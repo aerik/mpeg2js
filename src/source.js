@@ -14,6 +14,7 @@ import {
 } from './demux/detect.js';
 import { demuxElementaryStream } from './demux/elementary.js';
 import { demuxProgramStream } from './demux/program.js';
+import { demuxTransportStream } from './demux/transport.js';
 import { indexStream } from './gop-index.js';
 
 /**
@@ -39,14 +40,10 @@ export function openStream(input, options = {}) {
             demuxed = demuxElementaryStream(data.subarray(detected.offset));
             break;
         case CONTAINER_TRANSPORT:
-            // Arrives with M7. Detection already works, so the message can be specific
-            // rather than a generic parse failure.
-            throw new UnsupportedStreamError(
-                'transport stream demuxing is not implemented yet ' +
-                `(detected ${detected.packetSize}-byte packets at offset ${detected.offset})`,
-                detected.offset,
-                { reason: 'container', container: CONTAINER_TRANSPORT }
-            );
+            demuxed = demuxTransportStream(data, {
+                layout: { packetSize: detected.packetSize, offset: detected.offset },
+            });
+            break;
         case CONTAINER_UNKNOWN:
         default:
             throw new UnsupportedStreamError(

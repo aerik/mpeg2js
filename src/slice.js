@@ -288,11 +288,19 @@ export class SliceDecoder {
             return;
         }
 
-        if (motionType !== FRAME_MOTION_FRAME) {
+        if (motionType === FRAME_MOTION_DUAL_PRIME) {
             throw new BitstreamError(
-                'field and dual-prime prediction are not implemented yet (M6)',
+                'dual-prime prediction is not implemented yet',
                 reader.byteOffset
             );
+        }
+
+        if (motionType === FRAME_MOTION_FIELD) {
+            this._decodeFieldInFrameMacroblock(
+                reader, address, sequence, picture, frame, references,
+                hasForward, hasBackward, hasPattern, dctType
+            );
+            return;
         }
 
         this._decodePredictedMacroblock(
@@ -376,6 +384,174 @@ export class SliceDecoder {
         const mbX = (address % sequence.mbWidth) * 16;
         const mbY = Math.floor(address / sequence.mbWidth) * 16;
 
+        for (let blockIndex = 0; blockIndex < BLOCK_COUNT; blockIndex++) {
+            // cbp bit 5 selects block 0 and bit 0 selects block 5.
+            if ((cbp & (1 << (5 - blockIndex))) === 0) continue;
+
+            const isLuma = blockIndex < 4;
+            const matrix = isLuma
+                ? sequence.nonIntraQuantiserMatrix
+                : sequence.chromaNonIntraQuantiserMatrix;
+
+            const coefficients = this.blocks.decodeNonIntra(
+                reader, picture, matrix, this.quantiserScaleCode
+            );
+            idct(coefficients, this.samples, this.blocks.nonZeroCount, this.blocks.lastNonZero);
+
+            if (isLuma) {
+                const x = mbX + LUMA_BLOCK_X[blockIndex];
+                if (dctType === 0) {
+                    const y = mbY + LUMA_BLOCK_Y[blockIndex];
+                    addResidual(frame.y, frame.lumaOffset(x, y), frame.lumaStride, this.samples);
+                } else {
+                    const fieldOffset = blockIndex >= 2 ? 1 : 0;
+                    addResidualField(
+                        frame.y,
+                        frame.lumaOffset(x, mbY + fieldOffset),
+                        frame.lumaStride,
+                        this.samples
+                    );
+                }
+            } else {
+                const plane = blockIndex === 4 ? frame.cb : frame.cr;
+                addResidual(
+                    plane,
+                    frame.chromaOffset(mbX >> 1, mbY >> 1),
+                    frame.chromaStride,
+                    this.samples
+                );
+            }
+        }
+    }
+
+    /**
+     * Field-based prediction inside a frame picture (frame_motion_type = 01).
+     *
+     * Two vectors: the first predicts the macroblock's top-field lines (frame rows 0, 2,
+     * ... 14) and the second its bottom-field lines (rows 1, 3, ... 15). Each prediction is
+     * 16 samples wide by 8 field lines tall.
+     *
+     * This is NOT the same thing as 16x8 motion compensation in a field picture, which
+     * splits a macroblock into upper and lower halves. Conflating the two is a real design
+     * hazard, so they are named differently and handled separately.
+     *
+     * motion_vertical_field_select chooses the parity of the REFERENCE field, independently
+     * of which destination field the vector serves: a vector writing the top field may
+     * legitimately read the bottom field of the reference.
+     */
+    _decodeFieldInFrameMacroblock(
+        reader, address, sequence, picture, frame, references,
+        hasForward, hasBackward, hasPattern, dctType
+    ) {
+        const motion = this.motion;
+        const structure = picture.pictureStructure;
+
+        // Two vectors per direction, each preceded by its reference field selector.
+        const forwardSelect = [0, 0];
+        const backwardSelect = [0, 0];
+        const forwardX = [0, 0];
+        const forwardY = [0, 0];
+        const backwardX = [0, 0];
+        const backwardY = [0, 0];
+
+        if (hasForward) {
+            for (let r = 0; r < 2; r++) {
+                forwardSelect[r] = reader.read1();
+                forwardX[r] = decodeMotionVectorComponent(
+                    reader, motion, r, 0, 0, picture.fCode[0][0], MV_FORMAT_FIELD, structure
+                );
+                forwardY[r] = decodeMotionVectorComponent(
+                    reader, motion, r, 0, 1, picture.fCode[0][1], MV_FORMAT_FIELD, structure
+                );
+            }
+        }
+        if (hasBackward) {
+            for (let r = 0; r < 2; r++) {
+                backwardSelect[r] = reader.read1();
+                backwardX[r] = decodeMotionVectorComponent(
+                    reader, motion, r, 1, 0, picture.fCode[1][0], MV_FORMAT_FIELD, structure
+                );
+                backwardY[r] = decodeMotionVectorComponent(
+                    reader, motion, r, 1, 1, picture.fCode[1][1], MV_FORMAT_FIELD, structure
+                );
+            }
+        }
+
+        let cbp = 0;
+        if (hasPattern) {
+            cbp = VLC_CODED_BLOCK_PATTERN.decodeOrThrow(reader, 'coded_block_pattern');
+        }
+
+        const predictForward = hasForward || picture.codingType === PICTURE_TYPE_P;
+        const mbX = (address % sequence.mbWidth) * 16;
+        const mbY = Math.floor(address / sequence.mbWidth) * 16;
+
+        for (let field = 0; field < 2; field++) {
+            const useBoth = predictForward && hasBackward;
+            if (predictForward) {
+                this._predictField(
+                    frame, references.forward, mbX, mbY, field,
+                    forwardSelect[field], forwardX[field], forwardY[field], false
+                );
+            }
+            if (hasBackward) {
+                this._predictField(
+                    frame, references.backward, mbX, mbY, field,
+                    backwardSelect[field], backwardX[field], backwardY[field], useBoth
+                );
+            }
+            if (useBoth) {
+                this._averageField(frame, mbX, mbY, field);
+            }
+        }
+
+        this.blocks.resetDcPredictors(picture.intraDcPrecision);
+        if (!hasPattern) return;
+
+        this._addResidualBlocks(reader, sequence, picture, frame, cbp, mbX, mbY, dctType);
+    }
+
+    /** Predict one field of a macroblock from a reference field. */
+    _predictField(frame, reference, mbX, mbY, destField, refParity, mvX, mvY, toTemp) {
+        if (!reference) throw new BitstreamError('field prediction with no reference frame');
+
+        const lumaStride = frame.lumaStride;
+        const chromaStride = frame.chromaStride;
+
+        // Rows of one field are every other frame row, so the stride doubles and the origin
+        // shifts by one row for the bottom field.
+        const refLumaOrigin = reference.lumaOrigin + (refParity ? reference.lumaStride : 0);
+        const refChromaOrigin = reference.chromaOrigin + (refParity ? reference.chromaStride : 0);
+
+        const chromaMvX = chromaVector420(mvX);
+        const chromaMvY = chromaVector420(mvY);
+
+        // Field coordinates: half the frame row, since a field holds every other row.
+        const fieldY = mbY >> 1;
+        const chromaFieldY = mbY >> 2;
+        const cx = mbX >> 1;
+
+        if (toTemp) {
+            predictBlock(this.lumaTemp, destField * 8 * 16, 16, reference.y, refLumaOrigin, reference.lumaStride * 2, mbX, fieldY, 16, 8, mvX, mvY);
+            predictBlock(this.chromaTemp, destField * 4 * 8, 8, reference.cb, refChromaOrigin, reference.chromaStride * 2, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
+            predictBlock(this.chromaTemp, 64 + destField * 4 * 8, 8, reference.cr, refChromaOrigin, reference.chromaStride * 2, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
+            return;
+        }
+
+        predictBlock(frame.y, frame.lumaOffset(mbX, mbY + destField), lumaStride * 2, reference.y, refLumaOrigin, reference.lumaStride * 2, mbX, fieldY, 16, 8, mvX, mvY);
+        predictBlock(frame.cb, frame.chromaOffset(cx, (mbY >> 1) + destField), chromaStride * 2, reference.cb, refChromaOrigin, reference.chromaStride * 2, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
+        predictBlock(frame.cr, frame.chromaOffset(cx, (mbY >> 1) + destField), chromaStride * 2, reference.cr, refChromaOrigin, reference.chromaStride * 2, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
+    }
+
+    _averageField(frame, mbX, mbY, destField) {
+        const cx = mbX >> 1;
+        averageBlocks(frame.y, frame.lumaOffset(mbX, mbY + destField), frame.lumaStride * 2, this.lumaTemp, destField * 8 * 16, 16, 16, 8);
+        averageBlocks(frame.cb, frame.chromaOffset(cx, (mbY >> 1) + destField), frame.chromaStride * 2, this.chromaTemp, destField * 4 * 8, 8, 8, 4);
+        averageBlocks(frame.cr, frame.chromaOffset(cx, (mbY >> 1) + destField), frame.chromaStride * 2, this.chromaTemp, 64 + destField * 4 * 8, 8, 8, 4);
+    }
+
+    /** Decode the coded blocks of a predicted macroblock and add them to the prediction. */
+    _addResidualBlocks(reader, sequence, picture, frame, cbp, mbX, mbY, dctType) {
         for (let blockIndex = 0; blockIndex < BLOCK_COUNT; blockIndex++) {
             // cbp bit 5 selects block 0 and bit 0 selects block 5.
             if ((cbp & (1 << (5 - blockIndex))) === 0) continue;

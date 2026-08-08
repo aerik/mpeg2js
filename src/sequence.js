@@ -82,9 +82,22 @@ export class SequenceState {
         return (this.width + 15) >> 4;
     }
 
-    /** Macroblock rows in a full frame. */
+    /**
+     * Macroblock rows in a full frame.
+     *
+     * An interlaced sequence must have an even number of macroblock rows, so that each
+     * field gets a whole number of them. The coded frame is therefore rounded up to a
+     * multiple of 32 lines rather than 16.
+     *
+     * The two formulas agree whenever the height is already a multiple of 32, which covers
+     * 480 and 576 line content and hides the distinction on most real material. They differ
+     * at, for example, 112 lines: 7 rows if treated as progressive, 8 if interlaced. Get it
+     * wrong and the final slice row of every picture is rejected as out of range.
+     */
     get mbHeight() {
-        return (this.height + 15) >> 4;
+        return this.progressiveSequence
+            ? (this.height + 15) >> 4
+            : 2 * ((this.height + 31) >> 5);
     }
 
     /** Frames per second as a number, including the MPEG-2 extension scaling. */
