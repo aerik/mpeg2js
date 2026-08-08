@@ -25,6 +25,14 @@ rendering; playback and random access by frame index.
 **Not yet implemented:** field pictures (`picture_structure` 1 or 2), dual-prime motion,
 and concealment motion vectors. Streams using them are reported, not silently mis-decoded.
 
+**Known defect:** the transport stream demuxer mishandles `mpeg2_field_encoding.ts`. PID
+selection is correct (0x1023, confirmed against ffprobe) but the extracted elementary
+stream contains no sequence header and is larger than ffmpeg's extraction of the same file
+(635 KB against 518 KB), so PES payload extraction is dropping or including the wrong
+bytes. Two other transport streams demux correctly, so this is specific to something in
+this file's PES layout rather than broken across the board. That stream also needs field
+pictures, so fixing the demuxer alone will not make it decode.
+
 | Milestone | Scope | State |
 |---|---|---|
 | M0 | Repo, test harness, fixtures | done |
