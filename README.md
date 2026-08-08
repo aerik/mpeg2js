@@ -22,16 +22,38 @@ Working today: elementary, program and transport stream input; intra, predicted 
 bidirectional decoding; field DCT and field-based motion inside frame pictures; canvas
 rendering; playback and random access by frame index.
 
-**Not yet implemented:** field pictures (`picture_structure` 1 or 2), dual-prime motion,
-and concealment motion vectors. Streams using them are reported, not silently mis-decoded.
+**Not yet implemented:** field pictures (`picture_structure` 1 or 2) and dual-prime motion.
+Streams using them are reported, not silently mis-decoded.
 
-**Known defect:** the transport stream demuxer mishandles `mpeg2_field_encoding.ts`. PID
-selection is correct (0x1023, confirmed against ffprobe) but the extracted elementary
-stream contains no sequence header and is larger than ffmpeg's extraction of the same file
-(635 KB against 518 KB), so PES payload extraction is dropping or including the wrong
-bytes. Two other transport streams demux correctly, so this is specific to something in
-this file's PES layout rather than broken across the board. That stream also needs field
-pictures, so fixing the demuxer alone will not make it decode.
+### Field pictures: what is done and what remains
+
+The decoder side is in place and tested: field pairing (two complementary field pictures
+share one frame buffer), parity tracking, per-field border padding so the second field can
+reference the first, and the reference plumbing that carries the in-progress frame down to
+the slice layer. It is inert until the slice layer uses it.
+
+What remains, all in `src/slice.js`:
+
+1. **Destination geometry.** A field picture writes every other frame row, so the write
+   stride doubles and the base row is `pictureRow * 2 + parity`. This touches macroblock
+   addressing and both the intra and residual write paths.
+2. **`field_motion_type`.** Field-based (one vector) and 16x8 (two vectors, splitting the
+   macroblock into upper and lower halves *within the field*). Note this 16x8 is a
+   different thing from field-based prediction inside a frame picture, which is already
+   implemented; they are named distinctly in the code for that reason.
+3. **Reference field resolution.** The subtle one: for the second field of a frame, a
+   vector selecting the opposite parity references the first field of *the current frame*,
+   not the previous reference frame. `_references` already carries `current`,
+   `currentParity` and `isSecondField` for this.
+
+Three fixtures verify it: `sony-ct3.bs` (6 field pictures mixed with 4 frame pictures,
+also covering table B.15, alternate scan, non-linear quantiser and `intra_dc_precision > 0`),
+`t.mpg`, and `mpeg2_field_encoding.ts`.
+
+**Dual-prime is deliberately out of scope.** It can be written from the specification, but
+ffmpeg cannot encode it and no fixture in the corpus is confirmed to contain it, so it
+could not be verified. An untested branch that silently produces wrong pixels is worse than
+a clean error.
 
 | Milestone | Scope | State |
 |---|---|---|

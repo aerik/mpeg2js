@@ -15,6 +15,7 @@ import {
     EXT_SEQUENCE_DISPLAY,
     GROUP_START_CODE,
     PICTURE_START_CODE,
+    PICTURE_STRUCTURE_BOTTOM_FIELD,
     PICTURE_TYPE_B,
     PICTURE_TYPE_I,
     PICTURE_TYPE_P,
@@ -66,6 +67,13 @@ export class Mpeg2Decoder {
         // Set when a GOP is entered without a usable past reference, so the leading B
         // pictures that would predict from nothing can be dropped instead of predicted.
         this._dropLeadingB = false;
+
+        // Field pairing state. A frame built from two field pictures is only complete, and
+        // only displayable, once the second field has been decoded into it.
+        this._pendingFieldFrame = null;
+        this._pendingFieldParity = -1;
+        this.isSecondField = false;
+        this.currentParity = 0;
 
         this.stats = {
             pictures: 0,
@@ -192,10 +200,17 @@ export class Mpeg2Decoder {
     get _references() {
         // A P picture predicts forward from the most recent reference. A B picture predicts
         // forward from the older one and backward from the newer.
-        if (this.picture.codingType === PICTURE_TYPE_B) {
-            return { forward: this.olderReference, backward: this.newerReference };
-        }
-        return { forward: this.newerReference, backward: null };
+        const isB = this.picture.codingType === PICTURE_TYPE_B;
+        return {
+            forward: isB ? this.olderReference : this.newerReference,
+            backward: isB ? this.newerReference : null,
+            // Needed only by field pictures. The second field of a frame may predict from
+            // the first field of that same frame, which is not in either reference slot
+            // because the frame is still being built.
+            current: this.currentFrame,
+            currentParity: this.currentParity,
+            isSecondField: this.isSecondField,
+        };
     }
 
     _beginPicture(offset) {
@@ -220,6 +235,37 @@ export class Mpeg2Decoder {
             this._dropLeadingB = false;
         }
 
+        // Field pairing. Two field pictures of complementary parity share one frame
+        // buffer; only when both have been decoded is there a frame to display.
+        if (!this.picture.isFramePicture) {
+            const parity =
+                this.picture.pictureStructure === PICTURE_STRUCTURE_BOTTOM_FIELD ? 1 : 0;
+
+            if (this._pendingFieldFrame && this._pendingFieldParity !== parity) {
+                // Second field of the frame already in progress.
+                this.currentFrame = this._pendingFieldFrame;
+                this.isSecondField = true;
+            } else {
+                // First field, or a lost partner. A mismatched or missing second field
+                // means a field was dropped; start fresh rather than emitting a half
+                // decoded frame.
+                if (this._pendingFieldFrame) this.pool.release(this._pendingFieldFrame);
+                this.currentFrame = this.pool.acquire();
+                this.currentFrame.pictureCodingType = type;
+                this.currentFrame.temporalReference = this.picture.temporalReference;
+                this.isSecondField = false;
+            }
+            this._pendingFieldFrame = this.currentFrame;
+            this._pendingFieldParity = parity;
+            this.currentParity = parity;
+            this.stats.pictures++;
+            return;
+        }
+
+        this._pendingFieldFrame = null;
+        this.isSecondField = false;
+        this.currentParity = 0;
+
         this.currentFrame = this.pool.acquire();
         this.currentFrame.pictureCodingType = type;
         this.currentFrame.temporalReference = this.picture.temporalReference;
@@ -243,7 +289,18 @@ export class Mpeg2Decoder {
 
         const frame = this.currentFrame;
         this.currentFrame = null;
+
+        // Pad after every field, not just after a complete frame: the second field of a
+        // frame may reference the first field of that same frame, so the first field's
+        // borders have to be usable before the second is decoded.
         frame.padBorders();
+
+        if (!this.picture.isFramePicture && !this.isSecondField) {
+            // First field of a pair. Nothing to display yet.
+            return false;
+        }
+        this._pendingFieldFrame = null;
+        this._pendingFieldParity = -1;
 
         if (frame.pictureCodingType === PICTURE_TYPE_B) {
             this._emit(frame);
