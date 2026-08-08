@@ -1,0 +1,315 @@
+// Decoder orchestration: walks the elementary stream and drives the layers below.
+//
+// This owns sequence and picture state, the frame pool, the reference slots and the display
+// reorder. The slice decoder is handed a target frame and the references it needs; it never
+// chooses them. Keeping that split is what stops reference management from tangling with
+// pixel code, where B-frame and field-pairing bugs become very hard to localise.
+
+import { BitReader } from './bitreader.js';
+import { BitstreamError, UnsupportedStreamError } from './errors.js';
+import {
+    EXTENSION_START_CODE,
+    EXT_PICTURE_CODING,
+    EXT_QUANT_MATRIX,
+    EXT_SEQUENCE,
+    EXT_SEQUENCE_DISPLAY,
+    GROUP_START_CODE,
+    PICTURE_START_CODE,
+    PICTURE_TYPE_B,
+    PICTURE_TYPE_I,
+    PICTURE_TYPE_P,
+    SEQUENCE_END_CODE,
+    SEQUENCE_HEADER_CODE,
+    SLICE_START_CODE_MAX,
+    SLICE_START_CODE_MIN,
+    USER_DATA_START_CODE,
+} from './constants.js';
+import {
+    SequenceState,
+    parseQuantMatrixExtension,
+    parseSequenceDisplayExtension,
+    parseSequenceExtension,
+    parseSequenceHeader,
+    validateSequence,
+} from './sequence.js';
+import {
+    GopState,
+    PictureState,
+    parseGopHeader,
+    parsePictureCodingExtension,
+    parsePictureHeader,
+} from './picture.js';
+import { FramePool } from './frame.js';
+import { SliceDecoder } from './slice.js';
+
+export class Mpeg2Decoder {
+    constructor(options = {}) {
+        this.onFrame = options.onFrame ?? null;
+        this.onSequence = options.onSequence ?? null;
+        this.onError = options.onError ?? null;
+        /** When false, a failed picture is reported and skipped instead of aborting. */
+        this.strict = options.strict ?? false;
+
+        this.sequence = new SequenceState();
+        this.picture = new PictureState();
+        this.gop = new GopState();
+        this.slices = new SliceDecoder();
+
+        this.pool = null;
+        this.currentFrame = null;
+
+        // Reference slots. `older` is the forward reference for B pictures, `newer` is the
+        // most recently decoded reference and the source for P prediction.
+        this.olderReference = null;
+        this.newerReference = null;
+
+        // Set when a GOP is entered without a usable past reference, so the leading B
+        // pictures that would predict from nothing can be dropped instead of predicted.
+        this._dropLeadingB = false;
+
+        this.stats = {
+            pictures: 0,
+            framesEmitted: 0,
+            slices: 0,
+            skippedPictures: 0,
+            errors: [],
+        };
+    }
+
+    _ensurePool() {
+        if (
+            !this.pool ||
+            this.pool.mbWidth !== this.sequence.mbWidth ||
+            this.pool.mbHeight !== this.sequence.mbHeight
+        ) {
+            this._releaseReferences();
+            this.pool = new FramePool(this.sequence.mbWidth, this.sequence.mbHeight);
+        }
+    }
+
+    _releaseReferences() {
+        if (this.pool) {
+            if (this.olderReference) this.pool.release(this.olderReference);
+            if (this.newerReference) this.pool.release(this.newerReference);
+        }
+        this.olderReference = null;
+        this.newerReference = null;
+    }
+
+    /**
+     * @param {Uint8Array} video elementary stream
+     * @param {{limit?: number}} [options] stop after this many emitted frames
+     */
+    decode(video, options = {}) {
+        const limit = options.limit ?? Infinity;
+        const reader = new BitReader(video);
+
+        let sequenceValidated = false;
+        let pictureOpen = false;
+
+        for (;;) {
+            const code = reader.nextStartCode();
+            if (code < 0) break;
+            const offset = Math.max(0, reader.byteOffset - 4);
+
+            try {
+                if (code === SEQUENCE_HEADER_CODE) {
+                    pictureOpen = this._finishPicture(pictureOpen);
+                    parseSequenceHeader(reader, this.sequence, offset);
+                } else if (code === EXTENSION_START_CODE) {
+                    const id = reader.read(4);
+                    if (id === EXT_SEQUENCE) {
+                        parseSequenceExtension(reader, this.sequence, offset);
+                        if (!sequenceValidated) {
+                            validateSequence(this.sequence, offset);
+                            sequenceValidated = true;
+                            this._ensurePool();
+                            if (this.onSequence) this.onSequence(this.sequence);
+                        }
+                    } else if (id === EXT_SEQUENCE_DISPLAY) {
+                        parseSequenceDisplayExtension(reader, this.sequence);
+                    } else if (id === EXT_QUANT_MATRIX) {
+                        parseQuantMatrixExtension(reader, this.sequence);
+                    } else if (id === EXT_PICTURE_CODING) {
+                        parsePictureCodingExtension(reader, this.picture, offset);
+                        this._beginPicture(offset);
+                        pictureOpen = true;
+                    }
+                } else if (code === GROUP_START_CODE) {
+                    parseGopHeader(reader, this.gop);
+                    // closed_gop=0 at a random access point, or broken_link=1 after an
+                    // edit, means the leading B pictures reference a frame that was never
+                    // decoded. Drop them rather than predicting from grey.
+                    if (this.gop.brokenLink || (!this.gop.closedGop && !this.newerReference)) {
+                        this._dropLeadingB = true;
+                    }
+                } else if (code === PICTURE_START_CODE) {
+                    pictureOpen = this._finishPicture(pictureOpen);
+                    if (!sequenceValidated) {
+                        throw new BitstreamError('picture before sequence header', offset);
+                    }
+                    parsePictureHeader(reader, this.picture, offset);
+                } else if (code >= SLICE_START_CODE_MIN && code <= SLICE_START_CODE_MAX) {
+                    if (!pictureOpen) {
+                        throw new BitstreamError('slice outside a picture', offset);
+                    }
+                    if (this.currentFrame) {
+                        this.slices.decodeSlice(
+                            reader,
+                            code,
+                            this.sequence,
+                            this.picture,
+                            this.currentFrame,
+                            this._references
+                        );
+                        this.stats.slices++;
+                    }
+                } else if (code === SEQUENCE_END_CODE) {
+                    pictureOpen = this._finishPicture(pictureOpen);
+                }
+                // User data and unrecognised extensions need nothing: the next start code
+                // scan steps over their payload.
+            } catch (error) {
+                if (error instanceof UnsupportedStreamError) throw error;
+                if (this.strict) throw error;
+
+                this.stats.errors.push({ offset, message: error.message });
+                this.stats.skippedPictures++;
+                if (this.onError) this.onError(error);
+                this._abandonPicture();
+                pictureOpen = false;
+                if (this.stats.errors.length > 256) break;
+            }
+
+            if (this.stats.framesEmitted >= limit) break;
+        }
+
+        this._finishPicture(pictureOpen);
+        this.flush();
+        return this.stats;
+    }
+
+    get _references() {
+        // A P picture predicts forward from the most recent reference. A B picture predicts
+        // forward from the older one and backward from the newer.
+        if (this.picture.codingType === PICTURE_TYPE_B) {
+            return { forward: this.olderReference, backward: this.newerReference };
+        }
+        return { forward: this.newerReference, backward: null };
+    }
+
+    _beginPicture(offset) {
+        this._ensurePool();
+
+        const type = this.picture.codingType;
+
+        if (type === PICTURE_TYPE_B && this._dropLeadingB) {
+            // Nothing to predict from. Decode nothing and emit nothing.
+            this.currentFrame = null;
+            this.stats.pictures++;
+            this.stats.skippedPictures++;
+            return;
+        }
+        if (type === PICTURE_TYPE_P && !this.newerReference) {
+            throw new BitstreamError('P picture with no reference frame', offset);
+        }
+        if (type === PICTURE_TYPE_B && (!this.olderReference || !this.newerReference)) {
+            throw new BitstreamError('B picture with incomplete references', offset);
+        }
+        if (type === PICTURE_TYPE_I) {
+            this._dropLeadingB = false;
+        }
+
+        this.currentFrame = this.pool.acquire();
+        this.currentFrame.pictureCodingType = type;
+        this.currentFrame.temporalReference = this.picture.temporalReference;
+        this.stats.pictures++;
+    }
+
+    /**
+     * Complete the current picture and place it in the output order.
+     *
+     * Output order is derived structurally: a reference picture is held back until the next
+     * reference arrives, and B pictures are emitted as soon as they are decoded. It is NOT
+     * derived from temporal_reference, which is modulo 1024 and resets at every GOP header.
+     *
+     * @returns {boolean} always false, so callers can assign it to their open flag
+     */
+    _finishPicture(isOpen) {
+        if (!isOpen || !this.currentFrame) {
+            this.currentFrame = null;
+            return false;
+        }
+
+        const frame = this.currentFrame;
+        this.currentFrame = null;
+        frame.padBorders();
+
+        if (frame.pictureCodingType === PICTURE_TYPE_B) {
+            this._emit(frame);
+            return false;
+        }
+
+        // A new reference arriving means the previously most recent reference is now the
+        // oldest picture not yet displayed, so it is emitted here.
+        //
+        // Emit `newerReference`, not `olderReference`. Coded I0 P3 B1 B2 P6 must display as
+        // I0 B1 B2 P3 B4 B5 P6: when P3 is decoded, I0 is what becomes displayable, and I0
+        // is sitting in `newerReference` at that moment. Emitting `olderReference` instead
+        // lags by one reference and reorders the whole stream, yet produces an identical
+        // sequence for I+P content where display order already equals coded order, so the
+        // mistake hides completely until B pictures appear.
+        //
+        // Emitting does not release the frame: I0 stays in the slots because B1 and B2 have
+        // not been decoded yet and still predict from it.
+        if (this.newerReference) this._emit(this.newerReference);
+        this.olderReference = this.newerReference;
+        this.newerReference = frame;
+        return false;
+    }
+
+    _abandonPicture() {
+        if (this.currentFrame) {
+            this.pool.release(this.currentFrame);
+            this.currentFrame = null;
+        }
+    }
+
+    _emit(frame) {
+        this.stats.framesEmitted++;
+        if (this.onFrame) {
+            this.onFrame(frame);
+        } else {
+            this.pool.release(frame);
+        }
+    }
+
+    /**
+     * Drain the reference slots at end of stream.
+     *
+     * Without this the last one or two frames are silently lost, which is the single most
+     * common "the output is a frame short" defect.
+     */
+    flush() {
+        // Only the most recent reference is still undisplayed: the older slot was emitted
+        // when this one arrived.
+        if (this.newerReference) {
+            this._emit(this.newerReference);
+        }
+        this.olderReference = null;
+        this.newerReference = null;
+    }
+}
+
+/** Convenience for tests and tools: decode a stream and collect frames. */
+export function decodeToFrames(video, options = {}) {
+    const frames = [];
+    const decoder = new Mpeg2Decoder({
+        ...options,
+        onFrame: (frame) => {
+            frames.push(frame);
+        },
+    });
+    const stats = decoder.decode(video, options);
+    return { frames, stats, sequence: decoder.sequence, decoder };
+}
