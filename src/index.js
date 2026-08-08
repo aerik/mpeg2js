@@ -1,9 +1,17 @@
 // Public entry point.
-//
-// The pixel decoder, renderer and player arrive in later milestones. What is exported today
-// is the structural layer: container handling, header parsing and stream indexing.
 
+export { Mpeg2Player } from './player.js';
+export { Mpeg2Decoder, decodeToFrames } from './decoder.js';
 export { openStream } from './source.js';
+
+export { createRenderer, Canvas2dRenderer } from './render/renderer.js';
+export { frameToRgba } from './render/convert.js';
+
+export { Frame, FramePool, LUMA_BORDER, CHROMA_BORDER } from './frame.js';
+export { idct } from './idct.js';
+export { BlockDecoder } from './block.js';
+export { SliceDecoder } from './slice.js';
+export { MotionState, chromaVector420 } from './motion.js';
 
 export {
     Mpeg2Error,

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mpeg2Js demo</title>
+<style>
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 0; padding: 24px;
+           background: #14161a; color: #e6e8eb; }
+    h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+    .sub { color: #9aa3ad; margin: 0 0 20px; }
+    #drop { border: 2px dashed #39424d; border-radius: 8px; padding: 32px;
+            text-align: center; color: #9aa3ad; margin-bottom: 20px; }
+    #drop.over { border-color: #6ea8fe; color: #6ea8fe; }
+    canvas { background: #000; max-width: 100%; border-radius: 6px; display: block; }
+    .controls { display: flex; gap: 8px; align-items: center; margin: 16px 0; flex-wrap: wrap; }
+    button { background: #2b323b; color: #e6e8eb; border: 1px solid #39424d;
+             border-radius: 6px; padding: 6px 14px; cursor: pointer; font: inherit; }
+    button:hover:not(:disabled) { background: #39424d; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    input[type=range] { flex: 1; min-width: 180px; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px;
+         margin: 0; font-variant-numeric: tabular-nums; }
+    dt { color: #9aa3ad; }
+    #error { color: #ff8a8a; white-space: pre-wrap; margin-top: 12px; }
+    .hidden { display: none; }
+</style>
+</head>
+<body>
+
+<h1>Mpeg2Js</h1>
+<p class="sub">Pure-JavaScript MPEG-2 decoder. No plugins, no server, no GPU.</p>
+
+<div id="drop">
+    Drop an MPEG-2 file here, or <label style="text-decoration:underline;cursor:pointer">
+    choose one<input id="file" type="file" class="hidden"></label><br>
+    <small>elementary stream (.m2v), program stream (.mpg/.vob), or pixel data extracted from DICOM</small>
+</div>
+
+<div id="player" class="hidden">
+    <canvas id="canvas"></canvas>
+    <div class="controls">
+        <button id="playPause">Play</button>
+        <button id="prev">Prev</button>
+        <button id="next">Next</button>
+        <input id="scrub" type="range" min="0" value="0">
+        <span id="position">0 / 0</span>
+    </div>
+    <dl>
+        <dt>Container</dt><dd id="container">-</dd>
+        <dt>Size</dt><dd id="size">-</dd>
+        <dt>Frame rate</dt><dd id="rate">-</dd>
+        <dt>Frames</dt><dd id="frames">-</dd>
+        <dt>Decode speed</dt><dd id="fps">-</dd>
+    </dl>
+    <button id="exportFrame" style="margin-top:12px">Export current frame as PNG</button>
+</div>
+
+<div id="error"></div>
+
+<script type="module">
+import { Mpeg2Player } from '../src/index.js';
+
+const el = (id) => document.getElementById(id);
+const drop = el('drop');
+const errorBox = el('error');
+let player = null;
+
+// Rolling decode-rate estimate, so the cost of the pure-JS path is visible.
+let lastTime = 0;
+let smoothedFps = 0;
+
+function showError(err) {
+    errorBox.textContent = `${err.name}: ${err.message}`;
+    console.error(err);
+}
+
+async function load(buffer, label) {
+    errorBox.textContent = '';
+    try {
+        if (player) player.dispose();
+        player = new Mpeg2Player(el('canvas'), { loop: true });
+        await player.load(new Uint8Array(buffer));
+
+        el('player').classList.remove('hidden');
+        el('container').textContent = player.container;
+        el('size').textContent = `${player.width} x ${player.height}`;
+        el('rate').textContent = `${player.frameRate.toFixed(3)} fps`;
+        el('frames').textContent = `${player.frameCount}${label ? ` (${label})` : ''}`;
+
+        const scrub = el('scrub');
+        scrub.max = String(player.frameCount - 1);
+        scrub.value = '0';
+
+        player.onFrameRendered = (index) => {
+            el('position').textContent = `${index} / ${player.frameCount - 1}`;
+            scrub.value = String(index);
+
+            const now = performance.now();
+            if (lastTime) {
+                const instant = 1000 / Math.max(1, now - lastTime);
+                smoothedFps = smoothedFps ? smoothedFps * 0.9 + instant * 0.1 : instant;
+                el('fps').textContent = `${smoothedFps.toFixed(1)} fps`;
+            }
+            lastTime = now;
+        };
+        player.onError = showError;
+
+        await player.renderFrame(0);
+    } catch (err) {
+        showError(err);
+    }
+}
+
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    const file = e.dataTransfer.files[0];
+    if (file) load(await file.arrayBuffer(), file.name);
+});
+
+el('file').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (file) load(await file.arrayBuffer(), file.name);
+});
+
+el('playPause').addEventListener('click', () => {
+    if (!player) return;
+    if (player.playing) {
+        player.pause();
+        el('playPause').textContent = 'Play';
+    } else {
+        player.play();
+        el('playPause').textContent = 'Pause';
+    }
+});
+
+el('next').addEventListener('click', () => player && player.stepForward().catch(showError));
+el('prev').addEventListener('click', () => player && player.stepBackward().catch(showError));
+
+el('scrub').addEventListener('input', (e) => {
+    if (!player) return;
+    player.pause();
+    el('playPause').textContent = 'Play';
+    player.seek(Number(e.target.value)).catch(showError);
+});
+
+// Encoding is the caller's job: the library draws to a canvas and stops there. That keeps
+// a whole decoded clip out of memory, which matters because 484 frames of 720x480 is over
+// 600 MB as raw RGBA and about 24 MB as encoded stills.
+el('exportFrame').addEventListener('click', () => {
+    if (!player) return;
+    el('canvas').toBlob((blob) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `frame-${player.currentFrame}.png`;
+        a.click();
+        URL.revokeObjectURL(url);
+    }, 'image/png');
+});
+</script>
+</body>
+</html>
