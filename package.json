@@ -1,0 +1,22 @@
+{
+  "name": "mpeg2js",
+  "version": "0.1.0",
+  "description": "Pure-JavaScript MPEG-2 (ISO/IEC 13818-2) video decoder for the browser. Zero runtime dependencies.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/unit test/conformance",
+    "test:unit": "node --test test/unit",
+    "test:conformance": "node --test test/conformance",
+    "fixtures:dicom": "node tools/dicom-extract.mjs",
+    "fixtures:fetch": "node tools/fetch-samples.mjs",
+    "fixtures:gen": "node tools/gen-fixtures.mjs",
+    "fixtures": "npm run fixtures:dicom && npm run fixtures:fetch && npm run fixtures:gen",
+    "demo": "node tools/serve-demo.mjs"
+  }
+}

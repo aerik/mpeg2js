@@ -1,0 +1,113 @@
+# Mpeg2Js
+
+A pure-JavaScript MPEG-2 video decoder for the browser. Zero runtime dependencies, no
+server, no WASM, no GPU.
+
+## Why this exists
+
+No browser can decode MPEG-2. There is no `<video>` codec for it, and WebCodecs
+`VideoDecoder` exposes no MPEG-2 codec string. If you have MPEG-2 bytes and cannot
+transcode them server-side, decoding them in JavaScript is the only option.
+
+The immediate driver is DICOM: MPEG-2 Main Profile @ Main Level is a DICOM transfer syntax
+(`1.2.840.10008.1.2.4.100` / `.101`) that real imaging modalities emit. This library is
+standalone though, and knows nothing about DICOM.
+
+## Status
+
+Under construction. See `docs/conformance-checklist.md` for the correctness rules being
+implemented against, and the milestone list below for progress.
+
+| Milestone | Scope | State |
+|---|---|---|
+| M0 | Repo, test harness, fixtures | done |
+| M1 | Bitreader, headers, PS demux, GOP index | done |
+| M2 | Intra decode (I-frames) | pending |
+| M3 | P-frames | pending |
+| M4 | B-frames, reorder, flush | pending |
+| M5 | Rendering, player, worker, seek | pending |
+| M6 | Full MP@ML (field pictures, dual-prime) | pending |
+| M7 | Transport Stream, hardening | pending |
+| M8 | Performance pass | pending |
+
+## Intended API
+
+```js
+import { Mpeg2Player } from './src/index.js';
+
+const player = new Mpeg2Player(canvas, { loop: true, useWorker: true });
+await player.load(arrayBufferOrUrl);
+
+// streaming playback
+player.play();
+player.pause();
+player.stepForward();
+
+// random access by frame index; resolves once the frame is drawn
+await player.renderFrame(42, canvas);
+
+// export is caller-side, so the library never holds a whole clip in memory
+const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.85));
+```
+
+Ascending sequential access reuses decoder state, so exporting every frame is O(n). Random
+seeks decode from the nearest preceding I-frame, which for a typical 15-frame GOP costs up
+to ~14 extra frame decodes.
+
+## Supported
+
+- MPEG-2 video, ISO/IEC 13818-2 / ITU-T H.262, **Main Profile @ Main Level**, 4:2:0.
+- Progressive and interlaced: frame pictures, field pictures, field and 16x8 motion
+  compensation, dual-prime, alternate scan, concealment motion vectors.
+- Containers, auto-detected: raw elementary stream, Program Stream (pack/PES), Transport
+  Stream (188 / 192 / 204 byte).
+
+## Not supported
+
+- 4:2:2 and 4:4:4 profiles, High Level, scalable profiles. These are detected and rejected
+  with a typed error rather than decoded into garbage.
+- Audio. Program and Transport streams have their non-video streams discarded.
+- Image encoding. Render to a canvas and use `canvas.toBlob()`.
+- MPEG-1 video. The formats differ in ways that matter (escape coding, dequantisation,
+  mismatch control, chroma vector rounding), and this decoder implements MPEG-2.
+
+Inspect what the parser sees for any stream:
+
+```
+node tools/trace.mjs test/fixtures/some-stream.mpg --frames 20
+```
+
+## Development
+
+Requires Node 20+. ffmpeg and dcmtk are needed only to build test fixtures.
+
+```
+npm run fixtures     # download + generate + extract test streams
+npm test             # unit + conformance
+```
+
+Fixtures are never committed. See `test/fixtures/README.md`.
+
+## Licensing
+
+Everything under `src/` is original code written from the published format specification,
+with zero runtime dependencies and no third-party source. There is nothing to attribute and
+no copyleft exposure, so the library is free to use in a commercial product. See
+`docs/licensing.md` for the full position, including why the IDCT is derived from the
+mathematics rather than matched to an existing decoder.
+
+## How correctness is established
+
+Every part of an MPEG-2 decoder except the IDCT is bit-exact specified, and the tests are
+built to exploit that split:
+
+- The **IDCT** is pinned by the IEEE 1180 accuracy criteria - a hard pass/fail needing no
+  bitstream. It is the only component allowed to differ from another conforming decoder.
+- **Whole-stream decoding** is compared against ffmpeg within tolerances tight enough that
+  only IDCT variance fits inside them.
+- **Drift** is caught by PSNR slope across a long P chain. Permissible IDCT variance gives a
+  flat line; a real bug in mismatch control, dequantisation rounding or chroma vector
+  rounding gives a declining one. Slope distinguishes "allowed to differ" from "wrong" in a
+  way a fixed threshold cannot.
+- **Structure** - frame count, display order, picture types, dimensions - is asserted
+  against ffprobe with no tolerance at all.
