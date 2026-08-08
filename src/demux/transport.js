@@ -9,12 +9,14 @@
 
 import { BitstreamError, UnsupportedStreamError } from '../errors.js';
 import {
+    SEQUENCE_HEADER_CODE,
     TS_PACKET_SIZE,
     TS_PACKET_SIZE_M2TS,
     TS_STREAM_TYPE_MPEG1_VIDEO,
     TS_STREAM_TYPE_MPEG2_VIDEO,
     TS_SYNC_BYTE,
 } from '../constants.js';
+import { findStartCodeWhere } from '../bitreader.js';
 import { detectTransportLayout } from './detect.js';
 
 const PAT_PID = 0x0000;
@@ -113,6 +115,59 @@ function pesPayloadOffset(data) {
  * @param {Uint8Array} data
  * @returns {{video: Uint8Array, pts: Array, stats: object}}
  */
+/**
+ * First pass: find which PID carries the video.
+ *
+ * This has to happen before any payload is collected, because a stream is under no
+ * obligation to place its program tables at the front. Real captures routinely carry
+ * hundreds of video packets before the first PAT, and discarding those loses the sequence
+ * header along with them, leaving an elementary stream that begins mid-picture.
+ *
+ * @returns {number} the elementary PID carrying video, or -1
+ */
+function findVideoPid(data, layout) {
+    const packetSize = layout.packetSize;
+    const skip = payloadStartFor(packetSize);
+
+    const patAssembler = new SectionAssembler();
+    const pmtAssembler = new SectionAssembler();
+    let pmtPid = -1;
+
+    for (let at = layout.offset; at + packetSize <= data.length; at += packetSize) {
+        const packet = at + skip;
+        if (data[packet] !== TS_SYNC_BYTE) continue;
+
+        const pid = ((data[packet + 1] & 0x1f) << 8) | data[packet + 2];
+        if (pid !== PAT_PID && pid !== pmtPid) continue;
+
+        const payloadUnitStart = (data[packet + 1] & 0x40) !== 0;
+        const adaptationControl = (data[packet + 3] & 0x30) >> 4;
+        if (adaptationControl === 0 || adaptationControl === 2) continue;
+
+        let payload = packet + 4;
+        if (adaptationControl === 3) payload += 1 + data[payload];
+
+        const payloadEnd = packet + packetSize - (packetSize === 204 ? 16 : 0);
+        if (payload >= payloadEnd) continue;
+        const body = data.subarray(payload, payloadEnd);
+
+        if (pid === PAT_PID) {
+            const section = patAssembler.push(body, payloadUnitStart);
+            if (section) {
+                const found = parsePat(section);
+                if (found >= 0) pmtPid = found;
+            }
+        } else {
+            const section = pmtAssembler.push(body, payloadUnitStart);
+            if (section) {
+                const found = parsePmt(section);
+                if (found >= 0) return found;
+            }
+        }
+    }
+    return -1;
+}
+
 export function demuxTransportStream(data, options = {}) {
     const layout = options.layout ?? detectTransportLayout(data, data.length);
     if (!layout) {
@@ -122,11 +177,9 @@ export function demuxTransportStream(data, options = {}) {
     const packetSize = layout.packetSize;
     const skip = payloadStartFor(packetSize);
 
-    const patAssembler = new SectionAssembler();
-    const pmtAssembler = new SectionAssembler();
-
-    let pmtPid = -1;
-    let videoPid = -1;
+    // Resolve the video PID up front, so packets preceding the program tables are still
+    // collected rather than thrown away.
+    const videoPid = findVideoPid(data, layout);
 
     const chunks = [];
     let videoLength = 0;
@@ -181,24 +234,6 @@ export function demuxTransportStream(data, options = {}) {
         if (payload >= payloadEnd) continue;
         const body = data.subarray(payload, payloadEnd);
 
-        if (pid === PAT_PID) {
-            const section = patAssembler.push(body, payloadUnitStart);
-            if (section) {
-                const found = parsePat(section);
-                if (found >= 0) pmtPid = found;
-            }
-            continue;
-        }
-
-        if (pid === pmtPid) {
-            const section = pmtAssembler.push(body, payloadUnitStart);
-            if (section) {
-                const found = parsePmt(section);
-                if (found >= 0) videoPid = found;
-            }
-            continue;
-        }
-
         if (pid !== videoPid || videoPid < 0) continue;
 
         stats.videoPackets++;
@@ -212,8 +247,14 @@ export function demuxTransportStream(data, options = {}) {
                 videoLength += pending.length;
             }
             const offset = pesPayloadOffset(body);
-            pending = offset < 0 ? body : body.subarray(offset);
+            // A packet flagged as starting a PES packet that does not actually carry a PES
+            // header is damaged. Taking its payload anyway splices noise into the
+            // elementary stream, so drop it and wait for the next clean start.
+            pending = offset < 0 ? null : body.subarray(offset);
         } else if (pending) {
+            // Continuation packets before the first PES start belong to a packet whose
+            // header we never saw. That data cannot be reassembled, and `pending` being
+            // null here is what discards it.
             const merged = new Uint8Array(pending.length + body.length);
             merged.set(pending, 0);
             merged.set(body, pending.length);
@@ -235,12 +276,30 @@ export function demuxTransportStream(data, options = {}) {
         throw new BitstreamError('transport stream contained no video payload');
     }
 
-    const video = new Uint8Array(videoLength);
+    const assembled = new Uint8Array(videoLength);
     let out = 0;
     for (const chunk of chunks) {
-        video.set(chunk, out);
+        assembled.set(chunk, out);
         out += chunk.length;
     }
 
-    return { video, pts: [], stats, videoPid };
+    // Trim to the first sequence header, as the elementary demuxer does.
+    //
+    // PES packet boundaries do not align with picture boundaries, so a capture that begins
+    // mid-group-of-pictures yields a first PES payload that starts mid-picture. That data
+    // references a sequence header and reference frames that were never captured, so it is
+    // undecodable; keeping it only produces a stream that begins with a partial picture.
+    const firstSequenceHeader = findStartCodeWhere(
+        assembled,
+        0,
+        (code) => code === SEQUENCE_HEADER_CODE
+    );
+    if (firstSequenceHeader < 0) {
+        throw new BitstreamError(
+            'transport stream video contained no sequence header; nothing decodable'
+        );
+    }
+    stats.trimmedLeadingBytes = firstSequenceHeader;
+
+    return { video: assembled.subarray(firstSequenceHeader), pts: [], stats, videoPid };
 }
