@@ -277,13 +277,27 @@ export class SliceDecoder {
 
         if (isIntra) {
             if (picture.concealmentMotionVectors) {
-                throw new BitstreamError(
-                    'concealment motion vectors are not implemented yet (M6)',
-                    reader.byteOffset
+                // An intra macroblock carries a motion vector that a decoder may use to
+                // conceal damage. We do not conceal, but the vector still has to be parsed
+                // or the bitstream desynchronises, and the predictors still have to be
+                // updated because later macroblocks code against them.
+                //
+                // No motion type field is present: the condition for reading one is
+                // motion_forward or motion_backward, and both are zero for an intra
+                // macroblock. Frame-based prediction is implied in a frame picture.
+                const structure = picture.pictureStructure;
+                decodeMotionVectorComponent(
+                    reader, this.motion, 0, 0, 0, picture.fCode[0][0], MV_FORMAT_FRAME, structure
                 );
+                decodeMotionVectorComponent(
+                    reader, this.motion, 0, 0, 1, picture.fCode[0][1], MV_FORMAT_FRAME, structure
+                );
+                this.motion.duplicateToSecond(0);
+                reader.readMarkerBit('concealment motion vector');
+            } else {
+                // Without concealment vectors an intra macroblock resets the predictors.
+                this.motion.reset();
             }
-            // An intra macroblock without concealment vectors resets the motion predictors.
-            this.motion.reset();
             this._decodeIntraMacroblock(reader, address, sequence, picture, frame, dctType);
             return;
         }
