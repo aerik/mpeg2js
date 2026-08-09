@@ -97,6 +97,17 @@ export const LEVEL_LOW = 10;
 
 export const LEVEL_NAME = { 4: 'High', 6: 'High 1440', 8: 'Main', 10: 'Low' };
 
+/**
+ * Largest frame dimension this decoder will allocate buffers for.
+ *
+ * A resource limit, not a conformance check, and deliberately far above any frame an MPEG-2
+ * level permits so that no real stream meets it. horizontal_size and vertical_size are 14-bit
+ * fields, so a corrupt or hostile sequence header can ask for roughly 16383x16383, which is
+ * around 400 MB for one frame buffer and several times that once the pool fills. The cap is
+ * what turns that into a typed error instead of an out-of-memory crash.
+ */
+export const MAX_FRAME_DIMENSION = 4096;
+
 // ---------------------------------------------------------------------------------------
 // Frame rate. The coded value is an index; codes 1..8 are defined and 0 and 9..15 are not.
 // MPEG-2 may further scale these with extension_n / extension_d from the sequence

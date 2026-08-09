@@ -39,6 +39,7 @@ import {
     dualPrimeComponent,
 } from './motion.js';
 import { addResidual, addResidualField, averageBlocks, predictBlock } from './mc.js';
+import { CHROMA_BORDER, LUMA_BORDER } from './frame.js';
 
 /** Blocks per macroblock at 4:2:0. */
 const BLOCK_COUNT = 6;
@@ -871,16 +872,19 @@ export class SliceDecoder {
         const lumaTempOffset = regionY * 16;
         const chromaTempOffset = (regionY >> 1) * 8;
 
+        const lumaWidth = reference.codedWidth;
+        const chromaWidth = reference.codedWidth >> 1;
+
         if (toTemp) {
-            predictBlock(this.lumaTemp, lumaTempOffset, 16, reference.y, refLumaOrigin, refLumaStride, mbX, y, 16, height, mvX, mvY);
-            predictBlock(this.chromaTemp, chromaTempOffset, 8, reference.cb, refChromaOrigin, refChromaStride, cx, cy, 8, chromaHeight, chromaMvX, chromaMvY);
-            predictBlock(this.chromaTemp, 64 + chromaTempOffset, 8, reference.cr, refChromaOrigin, refChromaStride, cx, cy, 8, chromaHeight, chromaMvX, chromaMvY);
+            predictBlock(this.lumaTemp, lumaTempOffset, 16, reference.y, refLumaOrigin, refLumaStride, lumaWidth, LUMA_BORDER, mbX, y, 16, height, mvX, mvY);
+            predictBlock(this.chromaTemp, chromaTempOffset, 8, reference.cb, refChromaOrigin, refChromaStride, chromaWidth, CHROMA_BORDER, cx, cy, 8, chromaHeight, chromaMvX, chromaMvY);
+            predictBlock(this.chromaTemp, 64 + chromaTempOffset, 8, reference.cr, refChromaOrigin, refChromaStride, chromaWidth, CHROMA_BORDER, cx, cy, 8, chromaHeight, chromaMvX, chromaMvY);
             return;
         }
 
-        predictBlock(frame.y, dest.luma(mbX, y), dest.lumaStride, reference.y, refLumaOrigin, refLumaStride, mbX, y, 16, height, mvX, mvY);
-        predictBlock(frame.cb, dest.chroma(cx, cy), dest.chromaStride, reference.cb, refChromaOrigin, refChromaStride, cx, cy, 8, chromaHeight, chromaMvX, chromaMvY);
-        predictBlock(frame.cr, dest.chroma(cx, cy), dest.chromaStride, reference.cr, refChromaOrigin, refChromaStride, cx, cy, 8, chromaHeight, chromaMvX, chromaMvY);
+        predictBlock(frame.y, dest.luma(mbX, y), dest.lumaStride, reference.y, refLumaOrigin, refLumaStride, lumaWidth, LUMA_BORDER, mbX, y, 16, height, mvX, mvY);
+        predictBlock(frame.cb, dest.chroma(cx, cy), dest.chromaStride, reference.cb, refChromaOrigin, refChromaStride, chromaWidth, CHROMA_BORDER, cx, cy, 8, chromaHeight, chromaMvX, chromaMvY);
+        predictBlock(frame.cr, dest.chroma(cx, cy), dest.chromaStride, reference.cr, refChromaOrigin, refChromaStride, chromaWidth, CHROMA_BORDER, cx, cy, 8, chromaHeight, chromaMvX, chromaMvY);
     }
 
     _averageFieldPicture(frame, mbX, mbY, regionY, height) {
@@ -915,16 +919,19 @@ export class SliceDecoder {
         const chromaFieldY = mbY >> 2;
         const cx = mbX >> 1;
 
+        const lumaWidth = reference.codedWidth;
+        const chromaWidth = reference.codedWidth >> 1;
+
         if (toTemp) {
-            predictBlock(this.lumaTemp, destField * 8 * 16, 16, reference.y, refLumaOrigin, reference.lumaStride * 2, mbX, fieldY, 16, 8, mvX, mvY);
-            predictBlock(this.chromaTemp, destField * 4 * 8, 8, reference.cb, refChromaOrigin, reference.chromaStride * 2, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
-            predictBlock(this.chromaTemp, 64 + destField * 4 * 8, 8, reference.cr, refChromaOrigin, reference.chromaStride * 2, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
+            predictBlock(this.lumaTemp, destField * 8 * 16, 16, reference.y, refLumaOrigin, reference.lumaStride * 2, lumaWidth, LUMA_BORDER, mbX, fieldY, 16, 8, mvX, mvY);
+            predictBlock(this.chromaTemp, destField * 4 * 8, 8, reference.cb, refChromaOrigin, reference.chromaStride * 2, chromaWidth, CHROMA_BORDER, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
+            predictBlock(this.chromaTemp, 64 + destField * 4 * 8, 8, reference.cr, refChromaOrigin, reference.chromaStride * 2, chromaWidth, CHROMA_BORDER, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
             return;
         }
 
-        predictBlock(frame.y, dest.luma(mbX, mbY + destField), dest.lumaStride * 2, reference.y, refLumaOrigin, reference.lumaStride * 2, mbX, fieldY, 16, 8, mvX, mvY);
-        predictBlock(frame.cb, dest.chroma(cx, (mbY >> 1) + destField), dest.chromaStride * 2, reference.cb, refChromaOrigin, reference.chromaStride * 2, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
-        predictBlock(frame.cr, dest.chroma(cx, (mbY >> 1) + destField), dest.chromaStride * 2, reference.cr, refChromaOrigin, reference.chromaStride * 2, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
+        predictBlock(frame.y, dest.luma(mbX, mbY + destField), dest.lumaStride * 2, reference.y, refLumaOrigin, reference.lumaStride * 2, lumaWidth, LUMA_BORDER, mbX, fieldY, 16, 8, mvX, mvY);
+        predictBlock(frame.cb, dest.chroma(cx, (mbY >> 1) + destField), dest.chromaStride * 2, reference.cb, refChromaOrigin, reference.chromaStride * 2, chromaWidth, CHROMA_BORDER, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
+        predictBlock(frame.cr, dest.chroma(cx, (mbY >> 1) + destField), dest.chromaStride * 2, reference.cr, refChromaOrigin, reference.chromaStride * 2, chromaWidth, CHROMA_BORDER, cx, chromaFieldY, 8, 4, chromaMvX, chromaMvY);
     }
 
     _averageField(frame, mbX, mbY, destField) {
@@ -1023,16 +1030,19 @@ export class SliceDecoder {
         const chromaMvX = chromaVector420(mvX);
         const chromaMvY = chromaVector420(mvY);
 
+        const lumaWidth = reference.codedWidth;
+        const chromaWidth = reference.codedWidth >> 1;
+
         if (toTemp) {
-            predictBlock(this.lumaTemp, 0, 16, reference.y, reference.lumaOrigin, reference.lumaStride, mbX, mbY, 16, 16, mvX, mvY);
-            predictBlock(this.chromaTemp, 0, 8, reference.cb, reference.chromaOrigin, reference.chromaStride, cx, cy, 8, 8, chromaMvX, chromaMvY);
-            predictBlock(this.chromaTemp, 64, 8, reference.cr, reference.chromaOrigin, reference.chromaStride, cx, cy, 8, 8, chromaMvX, chromaMvY);
+            predictBlock(this.lumaTemp, 0, 16, reference.y, reference.lumaOrigin, reference.lumaStride, lumaWidth, LUMA_BORDER, mbX, mbY, 16, 16, mvX, mvY);
+            predictBlock(this.chromaTemp, 0, 8, reference.cb, reference.chromaOrigin, reference.chromaStride, chromaWidth, CHROMA_BORDER, cx, cy, 8, 8, chromaMvX, chromaMvY);
+            predictBlock(this.chromaTemp, 64, 8, reference.cr, reference.chromaOrigin, reference.chromaStride, chromaWidth, CHROMA_BORDER, cx, cy, 8, 8, chromaMvX, chromaMvY);
             return;
         }
 
-        predictBlock(frame.y, dest.luma(mbX, mbY), dest.lumaStride, reference.y, reference.lumaOrigin, reference.lumaStride, mbX, mbY, 16, 16, mvX, mvY);
-        predictBlock(frame.cb, dest.chroma(cx, cy), dest.chromaStride, reference.cb, reference.chromaOrigin, reference.chromaStride, cx, cy, 8, 8, chromaMvX, chromaMvY);
-        predictBlock(frame.cr, dest.chroma(cx, cy), dest.chromaStride, reference.cr, reference.chromaOrigin, reference.chromaStride, cx, cy, 8, 8, chromaMvX, chromaMvY);
+        predictBlock(frame.y, dest.luma(mbX, mbY), dest.lumaStride, reference.y, reference.lumaOrigin, reference.lumaStride, lumaWidth, LUMA_BORDER, mbX, mbY, 16, 16, mvX, mvY);
+        predictBlock(frame.cb, dest.chroma(cx, cy), dest.chromaStride, reference.cb, reference.chromaOrigin, reference.chromaStride, chromaWidth, CHROMA_BORDER, cx, cy, 8, 8, chromaMvX, chromaMvY);
+        predictBlock(frame.cr, dest.chroma(cx, cy), dest.chromaStride, reference.cr, reference.chromaOrigin, reference.chromaStride, chromaWidth, CHROMA_BORDER, cx, cy, 8, 8, chromaMvX, chromaMvY);
     }
 
     /**

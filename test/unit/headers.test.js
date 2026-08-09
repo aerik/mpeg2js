@@ -16,7 +16,17 @@ import {
 } from '../../src/picture.js';
 import { DEFAULT_INTRA_QUANTISER_MATRIX_RASTER, SCAN_ZIGZAG } from '../../src/tables.js';
 import { UnsupportedStreamError } from '../../src/errors.js';
-import { CHROMA_422, PICTURE_STRUCTURE_TOP_FIELD, PROFILE_HIGH, PROFILE_MAIN } from '../../src/constants.js';
+import {
+    CHROMA_422,
+    LEVEL_HIGH,
+    LEVEL_HIGH_1440,
+    LEVEL_LOW,
+    LEVEL_MAIN,
+    MAX_FRAME_DIMENSION,
+    PICTURE_STRUCTURE_TOP_FIELD,
+    PROFILE_HIGH,
+    PROFILE_MAIN,
+} from '../../src/constants.js';
 
 /** Minimal MSB-first bit writer, so header layouts can be built exactly as specified. */
 class BitWriter {
@@ -316,6 +326,59 @@ test('validateSequence rejects 4:2:2 and non-Main profiles with typed errors', (
     writeSequenceExtension(w3, { profile: PROFILE_MAIN, chromaFormat: 1, level: 8 });
     parseSequenceExtension(w3.toReader(), ok, 0);
     validateSequence(ok, 0);
+});
+
+test('validateSequence accepts every level defined for Main Profile', () => {
+    // All four levels share the coding tools; they differ only in how large and how fast a
+    // stream may be, and nothing here is sized to a particular level. High Level is what
+    // DICOM PS3.5 8.2.6 requires, so rejecting it would put transfer syntax
+    // 1.2.840.10008.1.2.4.101 out of reach for no implementation reason.
+    const build = (level) => {
+        const state = new SequenceState();
+        const w = new BitWriter();
+        writeSequenceHeader(w, { width: 1920, height: 1080 });
+        parseSequenceHeader(w.toReader(), state, 0);
+        const x = new BitWriter();
+        writeSequenceExtension(x, { profile: PROFILE_MAIN, level });
+        parseSequenceExtension(x.toReader(), state, 0);
+        return state;
+    };
+
+    for (const level of [LEVEL_LOW, LEVEL_MAIN, LEVEL_HIGH_1440, LEVEL_HIGH]) {
+        validateSequence(build(level), 0);
+    }
+
+    // Values the specification does not define. A level this table does not know means a
+    // header that was not understood, which is worth refusing rather than guessing at.
+    for (const level of [0, 1, 5, 7, 9, 15]) {
+        assert.throws(
+            () => validateSequence(build(level), 0),
+            (err) => err instanceof UnsupportedStreamError && err.detail.reason === 'level',
+            `level ${level} is reserved and should be refused`
+        );
+    }
+});
+
+test('validateSequence refuses a frame too large to allocate buffers for', () => {
+    // horizontal_size and vertical_size are 14 bits each, so a corrupt header can ask for a
+    // frame around 16383x16383. That is roughly 400 MB for one frame buffer and several times
+    // that once the pool fills, which is an out-of-memory crash rather than a decode failure.
+    // The cap is a resource limit and sits far above any real stream, so this is the only way
+    // to reach it.
+    const state = new SequenceState();
+    const w = new BitWriter();
+    writeSequenceHeader(w, { width: 4095, height: 4095 });
+    parseSequenceHeader(w.toReader(), state, 0);
+    const x = new BitWriter();
+    // The two extension bits carry the high bits of each size, giving 16383x16383.
+    writeSequenceExtension(x, { profile: PROFILE_MAIN, horizontalExt: 3, verticalExt: 3 });
+    parseSequenceExtension(x.toReader(), state, 0);
+
+    assert.ok(state.width > MAX_FRAME_DIMENSION, 'the fixture must actually exceed the cap');
+    assert.throws(
+        () => validateSequence(state, 0),
+        (err) => err instanceof UnsupportedStreamError && err.detail.reason === 'size'
+    );
 });
 
 test('validateSequence reports MPEG-1 (no sequence extension) distinctly', () => {

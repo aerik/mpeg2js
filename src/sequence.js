@@ -12,8 +12,8 @@ import {
     CHROMA_420,
     CHROMA_FORMAT_NAME,
     FRAME_RATE_TABLE,
-    LEVEL_MAIN,
     LEVEL_NAME,
+    MAX_FRAME_DIMENSION,
     PROFILE_MAIN,
     PROFILE_NAME,
     PROFILE_SIMPLE,
@@ -291,13 +291,26 @@ export function validateSequence(state, offset) {
             { reason: 'profile', profile: state.profile }
         );
     }
-    // Main Level bounds the frame size. Higher levels are rejected because the frame pool
-    // and buffer sizing assume Main Level, not because the coding tools differ.
-    if (state.level < LEVEL_MAIN) {
+    // Every level defined for Main Profile decodes: Low, Main, High 1440 and High all use the
+    // same coding tools, and nothing in this decoder is sized to a particular level. High
+    // Level is what DICOM PS3.5 8.2.6 requires (transfer syntax 1.2.840.10008.1.2.4.101),
+    // Main Level what 8.2.5 requires (1.2.840.10008.1.2.4.100). Only reserved values are
+    // rejected, because a level this table does not know is a header that was not understood.
+    if (LEVEL_NAME[state.level] === undefined) {
         throw new UnsupportedStreamError(
-            `level ${state.levelName} exceeds Main Level, which is not supported`,
+            `level ${state.level} is reserved and not defined by this specification`,
             offset,
             { reason: 'level', level: state.level }
+        );
+    }
+    // Guard the frame pool against a header asking for an absurd frame. See
+    // MAX_FRAME_DIMENSION: this bounds memory, it does not check level conformance.
+    if (state.width > MAX_FRAME_DIMENSION || state.height > MAX_FRAME_DIMENSION) {
+        throw new UnsupportedStreamError(
+            `frame size ${state.width}x${state.height} exceeds the ${MAX_FRAME_DIMENSION} ` +
+            'sample limit this decoder will allocate buffers for',
+            offset,
+            { reason: 'size', width: state.width, height: state.height }
         );
     }
     return state;

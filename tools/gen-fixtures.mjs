@@ -131,6 +131,44 @@ const FIXTURES_SPEC = [
             'pictures. NOT field pictures - ffmpeg cannot emit those.',
         args: [...source(), ...BASE, '-g', '12', '-bf', '0', '-flags', '+ildct+ilme', '-top', '1'],
     },
+    // High Level, for DICOM PS3.5 8.2.6 (transfer syntax 1.2.840.10008.1.2.4.101). The coding
+    // tools are the same as Main Level, so what these actually cover is everything that scales
+    // with frame size: slice_vertical_position beyond one byte, the larger f_codes a wide
+    // picture needs, pool and buffer sizing, and the seek index over an HD stream. They are
+    // kept to one second each because they are two orders of magnitude larger per frame than
+    // the rest of the corpus.
+    //
+    // -level 4 is what puts High in profile_and_level_indication; without it ffmpeg leaves the
+    // field at Main and the fixture silently stops testing the thing it exists for.
+    {
+        name: 'gen-hl-1080i.m2v',
+        covers:
+            'MP@HL 1920x1080 interlaced at 29.97, the format DICOM 8.2.6 lists first. ' +
+            'Interlaced FRAME pictures, not field pictures, which ffmpeg still cannot emit.',
+        args: [
+            ...source(1, '1920x1080', '30000/1001'), ...BASE,
+            '-b:v', '20M', '-g', '12', '-bf', '2', '-profile:v', '4', '-level', '4',
+            '-flags', '+ildct+ilme', '-top', '1',
+        ],
+    },
+    {
+        name: 'gen-hl-1080p.m2v',
+        covers: 'MP@HL 1920x1080 progressive at 25, the other 1080 form DICOM 8.2.6 allows.',
+        args: [
+            ...source(1, '1920x1080', 25), ...BASE,
+            '-b:v', '20M', '-g', '12', '-bf', '2', '-profile:v', '4', '-level', '4',
+        ],
+    },
+    {
+        name: 'gen-hl-720p60.m2v',
+        covers:
+            'MP@HL 1280x720 at 60, the highest frame rate DICOM 8.2.6 permits. Shorter GOPs ' +
+            'at this rate, so it also gives the seek index more entry points per second.',
+        args: [
+            ...source(1, '1280x720', 60), ...BASE,
+            '-b:v', '20M', '-g', '12', '-bf', '2', '-profile:v', '4', '-level', '4',
+        ],
+    },
     {
         name: 'gen-program-stream.mpg',
         covers: 'Program Stream container (pack/PES) wrapping the same video.',

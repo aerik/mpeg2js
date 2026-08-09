@@ -54,6 +54,25 @@ and the decoder is expected to reject it with a typed error rather than decode g
 so a failure says *which* tool broke. Real streams exercise everything at once and make
 regressions illegible.
 
+The three `gen-hl-*` streams are the exception to the "small and isolated" rule, because the
+thing they test *is* the size. They cover DICOM PS3.5 8.2.6 (MPEG2 Main Profile / High Level,
+transfer syntax `1.2.840.10008.1.2.4.101`): 1920x1080 interlaced and progressive, and 1280x720
+at 60. High Level shares every coding tool with Main Level, so what these actually exercise is
+whatever scales with frame size - macroblock address arithmetic, pool and buffer geometry, the
+larger f_codes a wide picture needs, cropping 1080 up to a coded 1088, and the seek index over
+a stream whose GOPs are megabytes. They are one second each for that reason.
+
+`-level 4` is what puts High into `profile_and_level_indication`. Without it ffmpeg writes
+Main and the fixture silently stops testing what it exists for, so
+`test/conformance/high-level.test.js` asserts the level rather than trusting the filename.
+
+`resolutionchange.mpg` starts 1920x1080 High Level and switches to 1280x720 at frame 33. It is
+a **structural** fixture, not a pixel one: ffmpeg conforms its raw output to a single frame
+size, so a whole-stream comparison compares different pictures to each other and reports
+nonsense (max error 238 at 7 dB, against 141 reference frames for 61 decoded). What it proves
+is that the frame pool is rebuilt at the new size and that the sequence is re-validated, so a
+stream cannot leave what the decoder supports without being noticed.
+
 ## Coverage
 
 Coverage is asserted, not assumed. `SliceDecoder` carries counters for the interlaced
@@ -90,6 +109,17 @@ seeking. See "Known gaps" for what the patched fixture can and cannot prove.
   on a game capture that could not be added here.
 - `test422.m2v` did not download. Redundant: `hhi_burst_422_short.bits` covers the same
   must-fail 4:2:2 case.
+- **High Level combined with field pictures.** The `gen-hl-*` fixtures are frame pictures,
+  because ffmpeg cannot emit field pictures at any size. Broadcast-derived 1080i MPEG-2
+  commonly does use field pictures, so the combination that real HD interlaced content is
+  most likely to arrive in is the one nothing here covers. Both halves are verified
+  separately - field pictures at SD by `sony-ct3.bs` and `mpeg2_field_encoding.ts`, High Level
+  by the generated fixtures - and the code paths do not interact, but that is an argument, not
+  a measurement.
+- **Motion vectors pointing outside the picture.** No fixture contains one, and none can:
+  13818-2 7.6.3.8 forbids them under the restricted slice structure that MP@ML and MP@HL both
+  use. The clamp that handles them is therefore exercised by `test/unit/mc.test.js` against a
+  synthetic reference plane rather than by any stream.
 
 ## Comparing against ffmpeg
 

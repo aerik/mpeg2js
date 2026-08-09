@@ -53,6 +53,23 @@ are the expensive ones, because they pass a visual check.
   MPEG-1 interpretation gives wrong display geometry.
 - Reject `chroma_format` other than 4:2:0 with a typed error. 4:2:2 and 4:4:4 are out of
   scope and must not be decoded into garbage.
+- **Level constrains size and rate, not coding tools.** Low, Main, High 1440 and High all
+  share one tool set, so a decoder that handles Main Level handles High Level too unless
+  something in it is sized to a particular level. Rejecting High Level costs DICOM PS3.5
+  8.2.6, transfer syntax `1.2.840.10008.1.2.4.101`, for no implementation reason. Reject only
+  the reserved level values, because a level the table does not know means a header that was
+  not understood.
+- **SILENT.** Validate **every** sequence extension, not just the first one seen. A stream can
+  begin inside what the decoder supports and leave it part way through, and `resolutionchange.mpg`
+  proves it happens in practice by switching frame size at picture 33. Validating once lets a
+  later header introduce a chroma format or a frame size that was supposed to be refused, past
+  the guard that exists to refuse it. Rebuild the frame pool on that change, and announce the
+  new size, or a renderer keeps drawing at the old geometry.
+- `horizontal_size` and `vertical_size` are 14 bits each, so a corrupt header can ask for
+  roughly 16383x16383 - about 400 MB for one frame buffer, and several times that once the
+  pool fills. Cap the frame size before allocating. This is a resource guard, not a
+  conformance check, and belongs far above any frame a level permits so no real stream meets
+  it.
 
 ## 3. Picture layer
 
@@ -198,9 +215,28 @@ are the expensive ones, because they pass a visual check.
 - For bidirectional prediction, interpolate each direction independently and then average
   the two results. Averaging source pixels before interpolation is wrong, because each
   prediction rounds separately.
-- Vectors may legally point outside the picture. Allocate reference planes with a border
-  and replicate edges once per frame rather than clamping on every access. This is both a
-  correctness and a performance decision.
+- Allocate reference planes with a border and replicate edges once per frame rather than
+  clamping on every access. This is both a correctness and a performance decision.
+- **The border does not have to cover the largest legal vector, and cannot.** Table 7-8 allows
+  vectors reaching 2048 samples at `f_code` 9, which no sane border matches. It does not need
+  to, because 7.6.3.8 requires that a bitstream only demand predictions from slices actually
+  encoded, and under the restricted slice structure MP@ML and MP@HL both use that means
+  reconstructed vectors never refer outside the coded picture at all. A border sized to a
+  block plus its half-pel tap is sufficient for every conforming stream.
+- **A corrupt stream is a different matter, and the failure does not look like corruption.**
+  Damaged input can carry any vector, and an unclamped read one sample past the border wraps
+  onto the neighbouring row while one far past it runs off the typed array, where `undefined`
+  turns the whole block to zero. Both read as decoder faults rather than as damaged input, on
+  exactly the truncated transfer a viewer is most likely to meet. Clamp the read *window*
+  rather than each sample: it costs a few comparisons per block instead of per pixel, and it
+  is exactly equivalent as long as the border is at least a block wide, since a window pushed
+  past the border lies wholly outside the picture and every sample in it resolves to the same
+  edge sample either way.
+- Borders are replicated a **frame** row at a time, so field addressing does not get exact
+  edge replication at the picture's bottom edge: the rows below hold the last frame row, which
+  belongs to the other field. Padding per parity would fix the field case and break the frame
+  case in exchange. ffmpeg pads per frame row for the same reason. Only out-of-range vectors
+  can observe the difference, so it costs nothing on conforming input.
 - **"16x8" is two different things** and conflating them is a genuine design hazard. In a
   frame picture, field-based prediction uses one vector for the top-field lines and another
   for the bottom-field lines of the same macroblock. In a field picture, 16x8 mode splits

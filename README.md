@@ -9,14 +9,22 @@ No browser can decode MPEG-2. There is no `<video>` codec for it, and WebCodecs
 `VideoDecoder` exposes no MPEG-2 codec string. If you have MPEG-2 bytes and cannot
 transcode them server-side, decoding them in JavaScript is the only option.
 
-The immediate driver is DICOM: MPEG-2 Main Profile @ Main Level is a DICOM transfer syntax
-(`1.2.840.10008.1.2.4.100` / `.101`) that real imaging modalities emit. This library is
-standalone though, and knows nothing about DICOM.
+The immediate driver is DICOM, which defines MPEG-2 as a transfer syntax that real imaging
+modalities emit. This library is standalone though, and knows nothing about DICOM.
+
+| DICOM PS3.5 | Format | Transfer syntax UID | State |
+|---|---|---|---|
+| 8.2.5 | MPEG2 Main Profile / Main Level | `1.2.840.10008.1.2.4.100`, `.100.1` | supported |
+| 8.2.6 | MPEG2 Main Profile / High Level | `1.2.840.10008.1.2.4.101`, `.101.1` | supported |
+
+Both sections say the container "is not constrained" and name MPEG-2 TS, PS, ES, PES and MP4
+as examples. TS, PS and ES are handled; **MP4 and bare PES are not** and are rejected as
+unrecognised.
 
 ## Status
 
-Feature complete for Main Profile @ Main Level. See `docs/conformance-checklist.md` for the
-correctness rules it is implemented against.
+Feature complete for Main Profile at every level it defines: Low, Main, High 1440 and High.
+See `docs/conformance-checklist.md` for the correctness rules it is implemented against.
 
 Elementary, program and transport stream input; intra, predicted and bidirectional
 decoding; the full interlaced tool set (field pictures, field DCT, field and 16x8 motion,
@@ -33,7 +41,8 @@ frame index.
 | M5 | Rendering, player, seek | done |
 | M6 | Full MP@ML | done |
 | M7 | Transport Stream | done |
-| M8 | Performance pass | measured; 4x real time, so not optimised further |
+| M8 | Performance pass | measured; 4x real time at SD, 1.1x at HD |
+| M9 | MP@HL (DICOM 8.2.6) | done |
 
 ### Measured conformance
 
@@ -50,12 +59,19 @@ because permissible transform variance is flat while a real arithmetic bug decli
 | `t.mpg` | field pictures in a program stream | 2 | 63.6 dB | -0.01 |
 | `gen-long-p-chain.m2v` | 300-frame P chain, the drift test | 4 | 56.3 dB | -0.19 |
 | `gen-interlaced.m2v` | field DCT and field motion in frame pictures | 3 | 59.7 dB | +0.04 |
+| `gen-hl-1080i.m2v` | MP@HL 1920x1080 interlaced at 29.97 | 3 | 70.6 dB | +0.01 |
+| `gen-hl-1080p.m2v` | MP@HL 1920x1080 progressive at 25 | 3 | 70.7 dB | -0.02 |
+| `gen-hl-720p60.m2v` | MP@HL 1280x720 at 60 | 3 | 69.2 dB | +0.01 |
 | 8 other generated streams | B.15, alternate scan, non-linear quant, cropping, all three containers | 3 | 61.5 dB | flat |
 | 4 downloaded streams | DVD VOB stills, matrixbench, mm-short, tcela-6 | 2 | 61.6 dB | flat |
 
 Out-of-scope input is rejected with a typed error naming the reason rather than mis-decoded:
-`hhi_burst_422_short.bits` and `xdcam8mp2-1s_small.ts` (4:2:2), `resolutionchange.mpg`
-(High Level).
+`hhi_burst_422_short.bits` and `xdcam8mp2-1s_small.ts` (4:2:2).
+
+`resolutionchange.mpg` decodes but is not in the table: it changes frame size from 1920x1080
+to 1280x720 part way through, so ffmpeg conforms its raw output to one size and a whole-stream
+pixel comparison compares different pictures to each other. It is asserted structurally
+instead, in `test/conformance/high-level.test.js`.
 
 **One gap worth stating plainly.** Dual prime inside a *frame* picture has no fixture. The
 corpus contains dual prime only in field pictures, and no encoder available here can produce
@@ -103,16 +119,23 @@ to ~14 extra frame decodes.
 
 ## Supported
 
-- MPEG-2 video, ISO/IEC 13818-2 / ITU-T H.262, **Main Profile @ Main Level**, 4:2:0.
+- MPEG-2 video, ISO/IEC 13818-2 / ITU-T H.262, **Main and Simple Profile**, 4:2:0, at every
+  level: Low, Main, High 1440 and High.
 - Progressive and interlaced: frame pictures, field pictures, field and 16x8 motion
   compensation, dual-prime, alternate scan, concealment motion vectors.
 - Containers, auto-detected: raw elementary stream, Program Stream (pack/PES), Transport
   Stream (188 / 192 / 204 byte).
+- Mid-stream changes of frame size: the pool is rebuilt and the new size is announced through
+  `onSequence`.
 
 ## Not supported
 
-- 4:2:2 and 4:4:4 profiles, High Level, scalable profiles. These are detected and rejected
-  with a typed error rather than decoded into garbage.
+- 4:2:2 and 4:4:4 chroma, High and scalable *profiles*. These are detected and rejected with
+  a typed error rather than decoded into garbage. Note that High *Level* is supported; it is
+  the High *Profile* that is not.
+- MP4 and bare PES containers, both of which DICOM PS3.5 8.2.5 and 8.2.6 permit.
+- Frames larger than 4096 samples in either direction. This is a memory guard rather than a
+  conformance limit, and sits far above any frame an MPEG-2 level allows.
 - Audio. Program and Transport streams have their non-video streams discarded.
 - Image encoding. Render to a canvas and use `canvas.toBlob()`.
 - MPEG-1 video. The formats differ in ways that matter (escape coding, dequantisation,

@@ -128,12 +128,21 @@ export class Mpeg2Decoder {
                     const id = reader.read(4);
                     if (id === EXT_SEQUENCE) {
                         parseSequenceExtension(reader, this.sequence, offset);
-                        if (!sequenceValidated) {
-                            validateSequence(this.sequence, offset);
-                            sequenceValidated = true;
-                            this._ensurePool();
-                            if (this.onSequence) this.onSequence(this.sequence);
-                        }
+                        // Validate EVERY sequence extension, not only the first. A stream can
+                        // start inside what this decoder handles and leave it part way
+                        // through: resolutionchange.mpg switches frame size at picture 33, and
+                        // nothing stops a stream switching chroma format or frame size the
+                        // same way. Validating once would let a later header introduce a
+                        // configuration that decodes into garbage, or a frame large enough to
+                        // exhaust memory, both past the guard that exists to catch them.
+                        validateSequence(this.sequence, offset);
+                        const resized =
+                            !this.pool ||
+                            this.pool.mbWidth !== this.sequence.mbWidth ||
+                            this.pool.mbHeight !== this.sequence.mbHeight;
+                        sequenceValidated = true;
+                        this._ensurePool();
+                        if (resized && this.onSequence) this.onSequence(this.sequence);
                     } else if (id === EXT_SEQUENCE_DISPLAY) {
                         parseSequenceDisplayExtension(reader, this.sequence);
                     } else if (id === EXT_QUANT_MATRIX) {
