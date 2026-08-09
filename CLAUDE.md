@@ -46,6 +46,14 @@ and the chroma motion vector rounding differs. Do not port MPEG-1 logic.
 - Whole-stream pixel comparison against ffmpeg uses tolerances tight enough that only IDCT
   variance fits inside them. **PSNR slope over a long P chain is the load-bearing check**:
   permissible variance is flat, a real bug declines.
+- **Coverage is asserted, not assumed.** `SliceDecoder` carries counters for the coding
+  tools that only downloaded fixtures can reach, and `test/conformance/field-pictures.test.js`
+  requires the corpus to reach each one. A fixture that silently fails to download must
+  become a test failure, never a quietly untested branch. Add a counter when you add a path
+  no generated stream can exercise.
+- **Reference extraction passes `-vsync 0`.** Without it ffmpeg duplicates any picture with
+  `repeat_first_field` and every comparison after the first repeat is off by one. See the
+  end of `docs/conformance-checklist.md`; it cost real debugging time once already.
 
 ## Style
 
