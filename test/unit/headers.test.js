@@ -209,6 +209,87 @@ test('quant_matrix_extension: load flag 0 leaves the matrix UNCHANGED', () => {
     );
 });
 
+test('quant_matrix_extension: a loaded luma matrix replaces the chroma matrix too', () => {
+    // At 4:2:0 there is only one matrix: load_chroma_intra_quantiser_matrix shall be zero,
+    // so chroma can never be given a matrix of its own and must track the luma one.
+    //
+    // Leaving a stale chroma matrix behind is close to invisible. Luma decodes perfectly and
+    // only colour is wrong, by an amount that reads as a colour space quibble rather than a
+    // decoder fault. It cost real time to find, hence this test.
+    const state = new SequenceState();
+
+    const seq = new BitWriter();
+    writeSequenceHeader(seq);
+    parseSequenceHeader(seq.toReader(), state, 0);
+
+    const luma = distinctMatrix();
+    const ext = new BitWriter();
+    ext.write(1, 1);
+    for (const v of luma) ext.write(v, 8); // intra_quantiser_matrix, zigzag order
+    ext.write(0, 1).write(0, 1).write(0, 1);
+    parseQuantMatrixExtension(ext.toReader(), state);
+
+    assert.deepEqual(
+        Array.from(state.chromaIntraQuantiserMatrix),
+        Array.from(state.intraQuantiserMatrix),
+        'chroma must follow the luma intra matrix loaded by a quant_matrix_extension'
+    );
+    assert.notDeepEqual(
+        Array.from(state.intraQuantiserMatrix),
+        Array.from(DEFAULT_INTRA_QUANTISER_MATRIX_RASTER),
+        'the test matrix must actually differ from the default, or it proves nothing'
+    );
+});
+
+test('quant_matrix_extension: a chroma matrix loaded afterwards wins', () => {
+    // Only legal at 4:2:2 and above, but the ordering is what makes the rule above safe:
+    // the luma copy happens first so an explicit chroma matrix can still override it.
+    const state = new SequenceState();
+
+    const seq = new BitWriter();
+    writeSequenceHeader(seq);
+    parseSequenceHeader(seq.toReader(), state, 0);
+
+    const luma = distinctMatrix();
+    const chroma = distinctMatrix().map((v) => Math.min(255, v + 3));
+
+    const ext = new BitWriter();
+    ext.write(1, 1);
+    for (const v of luma) ext.write(v, 8);
+    ext.write(0, 1); // load_non_intra_quantiser_matrix
+    ext.write(1, 1);
+    for (const v of chroma) ext.write(v, 8);
+    ext.write(0, 1); // load_chroma_non_intra_quantiser_matrix
+    parseQuantMatrixExtension(ext.toReader(), state);
+
+    assert.notDeepEqual(
+        Array.from(state.chromaIntraQuantiserMatrix),
+        Array.from(state.intraQuantiserMatrix),
+        'an explicitly loaded chroma matrix must survive the luma copy'
+    );
+});
+
+test('pictureMbHeight halves the frame height for a field picture', () => {
+    // A field picture covers every other frame row, so it has half the macroblock rows.
+    // Using the frame value writes past the end of the field, and the two agree for no
+    // real resolution, so getting it wrong is caught immediately or not at all.
+    const sequence = new SequenceState();
+    const seq = new BitWriter();
+    writeSequenceHeader(seq, { height: 480 });
+    parseSequenceHeader(seq.toReader(), sequence, 0);
+    const ext = new BitWriter();
+    writeSequenceExtension(ext, { progressiveSequence: false });
+    parseSequenceExtension(ext.toReader(), sequence, 0);
+
+    const framePicture = new PictureState();
+    const fieldPicture = new PictureState();
+    fieldPicture.pictureStructure = PICTURE_STRUCTURE_TOP_FIELD;
+
+    assert.equal(sequence.mbHeight, 30, 'interlaced 480 lines is 30 macroblock rows');
+    assert.equal(pictureMbHeight(sequence, framePicture), 30);
+    assert.equal(pictureMbHeight(sequence, fieldPicture), 15);
+});
+
 test('validateSequence rejects 4:2:2 and non-Main profiles with typed errors', () => {
     const base = () => {
         const state = new SequenceState();

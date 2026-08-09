@@ -217,6 +217,13 @@ export class Mpeg2Decoder {
         this._ensurePool();
 
         const type = this.picture.codingType;
+        const isField = !this.picture.isFramePicture;
+        const parity =
+            this.picture.pictureStructure === PICTURE_STRUCTURE_BOTTOM_FIELD ? 1 : 0;
+
+        // A field picture that completes the frame already in progress.
+        const isSecondField =
+            isField && this._pendingFieldFrame !== null && this._pendingFieldParity !== parity;
 
         if (type === PICTURE_TYPE_B && this._dropLeadingB) {
             // Nothing to predict from. Decode nothing and emit nothing.
@@ -225,7 +232,7 @@ export class Mpeg2Decoder {
             this.stats.skippedPictures++;
             return;
         }
-        if (type === PICTURE_TYPE_P && !this.newerReference) {
+        if (type === PICTURE_TYPE_P && !this.newerReference && !isSecondField) {
             throw new BitstreamError('P picture with no reference frame', offset);
         }
         if (type === PICTURE_TYPE_B && (!this.olderReference || !this.newerReference)) {
@@ -237,11 +244,14 @@ export class Mpeg2Decoder {
 
         // Field pairing. Two field pictures of complementary parity share one frame
         // buffer; only when both have been decoded is there a frame to display.
-        if (!this.picture.isFramePicture) {
-            const parity =
-                this.picture.pictureStructure === PICTURE_STRUCTURE_BOTTOM_FIELD ? 1 : 0;
-
-            if (this._pendingFieldFrame && this._pendingFieldParity !== parity) {
+        //
+        // The P-without-reference check above is deliberately relaxed for a second field.
+        // The very first frame of a stream may be coded as an I field followed by a P
+        // field, and 7.6.3.5 constrains that P field so it can only predict from its own
+        // frame's I field. It is legal, and it is the ordinary way to open an interlaced
+        // stream, so rejecting it would refuse the first frame of perfectly valid content.
+        if (isField) {
+            if (isSecondField) {
                 // Second field of the frame already in progress.
                 this.currentFrame = this._pendingFieldFrame;
                 this.isSecondField = true;
@@ -262,7 +272,8 @@ export class Mpeg2Decoder {
             return;
         }
 
-        this._pendingFieldFrame = null;
+        // A frame picture arriving while a field is pending means its partner never came.
+        this._discardPendingField();
         this.isSecondField = false;
         this.currentParity = 0;
 
@@ -327,8 +338,25 @@ export class Mpeg2Decoder {
 
     _abandonPicture() {
         if (this.currentFrame) {
+            // A half-decoded first field must not stay pending: its partner would decode
+            // into a frame whose other field is stale, which is worse than a dropped frame
+            // because it looks decoded.
+            if (this._pendingFieldFrame === this.currentFrame) {
+                this._pendingFieldFrame = null;
+                this._pendingFieldParity = -1;
+            }
             this.pool.release(this.currentFrame);
             this.currentFrame = null;
+        }
+    }
+
+    /** Drop a first field whose partner never arrived. */
+    _discardPendingField() {
+        if (this._pendingFieldFrame) {
+            this.pool.release(this._pendingFieldFrame);
+            this._pendingFieldFrame = null;
+            this._pendingFieldParity = -1;
+            this.stats.skippedPictures++;
         }
     }
 
@@ -348,6 +376,10 @@ export class Mpeg2Decoder {
      * common "the output is a frame short" defect.
      */
     flush() {
+        // An unpaired first field at end of stream is half a frame. Emitting it would show
+        // one field of new content interlaced with whatever the recycled buffer held.
+        this._discardPendingField();
+
         // Only the most recent reference is still undisplayed: the older slot was emitted
         // when this one arrived.
         if (this.newerReference) {

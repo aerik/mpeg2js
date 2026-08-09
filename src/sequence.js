@@ -233,10 +233,28 @@ export function parseSequenceDisplayExtension(reader, state) {
  *
  * Note the flag semantics are the OPPOSITE of the sequence header: a zero here means
  * "unchanged", not "revert to default".
+ *
+ * A loaded luma matrix REPLACES the chroma matrix too. The spec states it for 4:2:2 and
+ * 4:4:4 ("the new values shall be used for both the luminance intra matrix and the
+ * chrominance intra matrix"), and at 4:2:0 it is unavoidable, because there
+ * load_chroma_intra_quantiser_matrix shall be zero and so a separate chroma matrix can
+ * never be loaded at all: the luma matrix is the only matrix there is.
+ *
+ * Leaving the chroma copies behind here is a nasty defect. Luma decodes perfectly while
+ * chroma dequantises against a stale matrix, so the picture keeps its detail and only
+ * colour drifts, by an amount too small to look like a decoder fault. The order below
+ * matters as well: the chroma load comes after, because 4:2:2 and 4:4:4 are allowed to
+ * override with a different matrix once this one has been applied.
  */
 export function parseQuantMatrixExtension(reader, state) {
-    if (reader.readFlag()) readQuantiserMatrix(reader, state.intraQuantiserMatrix);
-    if (reader.readFlag()) readQuantiserMatrix(reader, state.nonIntraQuantiserMatrix);
+    if (reader.readFlag()) {
+        readQuantiserMatrix(reader, state.intraQuantiserMatrix);
+        state.chromaIntraQuantiserMatrix.set(state.intraQuantiserMatrix);
+    }
+    if (reader.readFlag()) {
+        readQuantiserMatrix(reader, state.nonIntraQuantiserMatrix);
+        state.chromaNonIntraQuantiserMatrix.set(state.nonIntraQuantiserMatrix);
+    }
     if (reader.readFlag()) readQuantiserMatrix(reader, state.chromaIntraQuantiserMatrix);
     if (reader.readFlag()) readQuantiserMatrix(reader, state.chromaNonIntraQuantiserMatrix);
     return state;

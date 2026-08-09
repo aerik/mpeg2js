@@ -21,9 +21,18 @@ import { openStream } from '../src/index.js';
 import { decodeToFrames } from '../src/decoder.js';
 import { ffmpegPath, run } from './ffmpeg-path.mjs';
 
-/** Decode a fixture with ffmpeg into planar yuv420p. */
+/**
+ * Decode a fixture with ffmpeg into planar yuv420p.
+ *
+ * -vsync 0 is load-bearing, not tidiness. Without it ffmpeg conforms its output to a
+ * constant frame rate, which DUPLICATES any picture carrying repeat_first_field. The
+ * reference then holds more frames than the stream codes, every comparison after the first
+ * repeat is off by one, and the result reads as a decoder that is correct for two frames and
+ * then catastrophically wrong. Only interlaced conformance streams tend to set the flag, so
+ * this stays invisible until exactly the content that is hardest to debug.
+ */
 export function referenceYuv(file, frames) {
-    const args = ['-v', 'error', '-i', file, '-an'];
+    const args = ['-v', 'error', '-vsync', '0', '-i', file, '-an'];
     if (frames) args.push('-frames:v', String(frames));
     args.push('-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-');
     return run(ffmpegPath(), args);
