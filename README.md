@@ -41,7 +41,7 @@ frame index.
 | M5 | Rendering, player, seek | done |
 | M6 | Full MP@ML | done |
 | M7 | Transport Stream | done |
-| M8 | Performance pass | measured; SD real time, HD needs the worker |
+| M8 | Performance pass | done; SD 5.2x real time, 1080i 1.2x |
 | M9 | MP@HL (DICOM 8.2.6) | done |
 | M10 | Off-thread decoding | done |
 
@@ -83,41 +83,57 @@ rather than being mistaken for coverage.
 
 ### Measured performance
 
-All three rows measured in one sitting, because they are not comparable otherwise: the same
-build on the same file measured 23.6 ms/frame one day and 47.7 the next, on a machine sitting
-at base clock instead of turbo. Treat the ratios between rows as the durable result and the
-absolute numbers as "this laptop, that afternoon".
+All rows measured in one sitting, because they are not comparable otherwise: the same build on
+the same file measured 23.6 ms/frame one day and 47.7 the next, on a machine sitting at base
+clock instead of turbo. Treat the ratios as the durable result and the absolute numbers as
+"this laptop, that afternoon".
 
 | Content | Decode | YUV to RGBA | Total | Real time |
 |---|---|---|---|---|
-| 720x480 at 29.97 (the DICOM content) | 12.84 ms | 2.30 ms | 15.14 ms | **2.2x** |
-| 1280x720 at 60 | 18.14 ms | 6.03 ms | 24.17 ms | 0.7x |
-| 1920x1080 at 29.97 | 45.78 ms | 14.22 ms | 60.00 ms | 0.6x |
+| 720x480 at 29.97 (the DICOM content) | 5.15 ms | 1.29 ms | 6.44 ms | **5.2x** |
+| 1280x720 at 60 | 8.67 ms | 3.16 ms | 11.82 ms | **1.4x** |
+| 1920x1080 at 29.97 | 19.42 ms | 7.36 ms | 26.79 ms | **1.2x** |
 
-**Standard definition plays comfortably. High definition does not, and no amount of tuning
-inside the current design will change that** - 1080i needs a 4x speedup to reach real time and
-the whole colour conversion is only a quarter of the cost.
+Every format DICOM PS3.5 8.2.6 permits decodes faster than real time, HD included, though 1080i
+does so with only about 20% to spare and will not on a slower or busier machine.
 
-What HD gets instead is the worker, so that falling behind stays a playback problem rather
-than becoming a frozen page. Measured in a browser on a 1080i clip, dragging the scrub bar
-across the stream:
+**An earlier version of this section said the opposite** - that HD could not reach real time and
+that "no amount of tuning inside the current design will change that". That was wrong twice
+over. The measurement behind it was taken with the CPU pinned at base clock, and the tuning it
+ruled out turned out to be worth 15-21%. It is left recorded here because it is the exact
+mistake the measurement notes in `CLAUDE.md` exist to prevent.
+
+Where the decode time goes, profiled on 1080i before the transform was rewritten: **IDCT 38%**,
+motion compensation 19%, colour conversion 16%, coefficient decoding 12%.
+
+Ablation inside the IDCT put multiplies at 47% of it, scaling at 29%, saturation at 21%. So the
+transform now runs as an even/odd butterfly, 22 multiplies per pass against 64, which measured:
+
+| | Decode | Total |
+|---|---|---|
+| 1920x1080 | -18.6% | -14.6% |
+| 720x480 (DICOM) | -24.6% | -21.1% |
+
+against a 0.6% noise floor, with the transform alone 33-36% faster on 60,000 captured blocks.
+
+**The rewrite is bit-identical, not merely accurate.** The decomposition regroups a sum of
+integer products and takes its constants from the basis matrix rather than re-rounding cosines,
+so every fixture decodes to the same bytes as before, hash comparison still works, and IEEE
+1180 conformance carries over rather than needing to be re-established. `test/unit/idct.test.js`
+checks that against a direct matrix multiply rather than taking the argument on trust.
+
+Two shortcuts that looked obvious and were not worth having are documented in
+`docs/conformance-checklist.md`: the DC-only fast path fires on under 1% of blocks, and cutting
+the multiply count threefold for the commonest block shape moved whole-stream decoding by about
+1%. Mismatch control is the reason for both.
+
+Off the main thread, decoding is no faster but a stalled decode stops being a frozen page.
+Measured in a browser on a 1080i clip, dragging the scrub bar across the stream:
 
 | | Worst main-thread stall |
 |---|---|
 | Main thread | 672 ms |
 | Worker | 47 ms |
-
-Where the decode time actually goes, profiled on 1080i: **IDCT 38%**, motion compensation
-19%, colour conversion 16%, coefficient decoding 12%.
-
-The IDCT number is the interesting one, and it resisted the obvious fixes. Its cost is not the
-~1000 multiply-accumulates per block: cutting those roughly threefold for the 60% of blocks
-that have only two non-zero rows moved whole-stream decoding by about 1%. Measured directly on
-60,000 captured blocks the transform runs at ~2.2 us each, which is close to what the operation
-count alone predicts, so the remaining win there is a different algorithm (a butterfly
-decomposition, roughly 4x fewer multiplies) rather than a better implementation of this one.
-That would change every output sample, so it needs re-validating against IEEE 1180 and the
-whole corpus rather than a hash comparison.
 
 ## Intended API
 

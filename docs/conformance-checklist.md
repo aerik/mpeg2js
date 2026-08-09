@@ -182,9 +182,25 @@ are the expensive ones, because they pass a visual check.
   flat block at mid-grey once the transform's DC gain is applied. Needing to add 128 means
   something upstream is wrong.
 - The IDCT is **not** bit-exact specified; conformance is defined by the IEEE 1180 accuracy
-  criteria. This is the only place where two conforming decoders may legitimately differ.
-  `src/idct-reference.js` is nonetheless matched to ffmpeg's `-idct simple` so that tests
-  can assert exact equality; `src/idct-fast.js` is then validated against that reference.
+  criteria. This is the only place where two conforming decoders may legitimately differ, and
+  it is why whole-stream pixel comparisons here use a tolerance while everything else is
+  asserted exactly. There is one transform, `src/idct.js`, derived from the definition and
+  pinned by `test/unit/idct.test.js`. The two-file reference-plus-fast arrangement sketched in
+  the original plan was never built and is not needed: the fast paths are all bit-identical to
+  the direct form, so they are checked by equality rather than by tolerance.
+- **Sparsity that survives mismatch control is the only sparsity worth exploiting.** The
+  obvious DC-only shortcut fires on under 1% of blocks, because mismatch control toggles the
+  last coefficient whenever a block's sum is even and so leaves roughly half of all blocks with
+  a lone value at raster index 63. That single coefficient defeats "how many coefficients are
+  set" as a test. Counting non-zero *rows* survives it: 59.5% of blocks at HD have exactly two
+  non-zero rows, 0 and 7.
+- An even/odd butterfly is worth about a third of the transform's running time, and it can be
+  made **exactly** equivalent rather than merely accurate. `B[7-x][u] = (-1)^u B[x][u]` follows
+  from `cos(u PI - t) = (-1)^u cos(t)`, so splitting the sum by the parity of `u` only regroups
+  integer products, and integer addition does not care how it is grouped. Take the constants
+  from the basis matrix rather than rounding cosines a second time and the output is bit for
+  bit unchanged, which keeps hash comparison usable and carries IEEE 1180 conformance over
+  instead of forcing it to be re-established.
 
 ## 11. Motion vectors
 

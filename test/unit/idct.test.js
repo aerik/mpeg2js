@@ -11,11 +11,126 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { IDCT_OUTPUT_MAX, IDCT_OUTPUT_MIN, idct } from '../../src/idct.js';
+import { IDCT_BASIS, IDCT_OUTPUT_MAX, IDCT_OUTPUT_MIN, idct } from '../../src/idct.js';
 
 // ---------------------------------------------------------------------------------------
 // Double-precision reference transforms, separable for speed. Test-only.
 // ---------------------------------------------------------------------------------------
+
+/**
+ * The transform is computed as an even/odd butterfly rather than as eight dot products, which
+ * is worth about a third of its running time. That rewrite is only safe because it is EXACT:
+ * it regroups a sum of integer products, and integer addition does not care how it is
+ * grouped. The claim rests entirely on the butterfly using the same rounded constants the
+ * direct form uses, so these two tests check that rather than trusting the derivation.
+ *
+ * If either fails, the transform has silently become a different one and every pixel in the
+ * corpus moved with it.
+ */
+test('the butterfly uses exactly the basis matrix constants', () => {
+    // K0 serves both u=0 and u=4, which holds because cos(pi/4) is 1/sqrt2, so both entries
+    // round to the same integer. The whole even-half factoring depends on it.
+    assert.equal(IDCT_BASIS[0], IDCT_BASIS[4], 'B[0][0] and B[0][4] must be the same constant');
+
+    // Every basis entry is one of row 0's magnitudes, up to sign. That is what lets the
+    // butterfly work from seven constants instead of sixty-four.
+    const magnitudes = new Set();
+    for (let u = 0; u < 8; u++) magnitudes.add(Math.abs(IDCT_BASIS[u]));
+    for (let x = 0; x < 8; x++) {
+        for (let u = 0; u < 8; u++) {
+            assert.ok(
+                magnitudes.has(Math.abs(IDCT_BASIS[x * 8 + u])),
+                `B[${x}][${u}] is not one of row 0's magnitudes`
+            );
+        }
+    }
+});
+
+test('the butterfly reproduces the direct transform bit for bit', () => {
+    // Drive the real idct against a straight matrix multiply in the same fixed point, over
+    // inputs that reach every path: dense, sparse, DC only, single rows, and the saturation
+    // limits. Any disagreement at all is a failure; this is not an accuracy comparison.
+    const ROW_SHIFT = 10;
+    const COLUMN_SHIFT = 18;
+    const scale = (sum, shift) => {
+        const round = 1 << (shift - 1);
+        const div = 1 << shift;
+        return sum >= 0 ? Math.floor((sum + round) / div) : -Math.floor((round - sum) / div);
+    };
+    const direct = (block) => {
+        const mid = new Int32Array(64);
+        for (let y = 0; y < 8; y++) {
+            for (let x = 0; x < 8; x++) {
+                let sum = 0;
+                for (let u = 0; u < 8; u++) sum += IDCT_BASIS[x * 8 + u] * block[y * 8 + u];
+                mid[y * 8 + x] = scale(sum, ROW_SHIFT);
+            }
+        }
+        const result = new Int16Array(64);
+        for (let x = 0; x < 8; x++) {
+            for (let y = 0; y < 8; y++) {
+                let sum = 0;
+                for (let v = 0; v < 8; v++) sum += IDCT_BASIS[y * 8 + v] * mid[v * 8 + x];
+                const value = scale(sum, COLUMN_SHIFT);
+                result[y * 8 + x] = value < IDCT_OUTPUT_MIN
+                    ? IDCT_OUTPUT_MIN
+                    : value > IDCT_OUTPUT_MAX
+                      ? IDCT_OUTPUT_MAX
+                      : value;
+            }
+        }
+        return result;
+    };
+
+    let seed = 0x2f6e2b1;
+    const random = (limit) => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return (seed % (2 * limit + 1)) - limit;
+    };
+
+    const cases = [];
+    // Dense blocks at several amplitudes, including past the saturation limits.
+    for (const limit of [1, 5, 300, 2048]) {
+        for (let n = 0; n < 60; n++) {
+            const b = new Int16Array(64);
+            for (let i = 0; i < 64; i++) b[i] = random(limit);
+            cases.push(b);
+        }
+    }
+    // The shapes real streams actually produce, which the sparse paths are written for.
+    for (let i = 0; i < 64; i++) {
+        const single = new Int16Array(64);
+        single[i] = 1 + (i % 97);
+        cases.push(single);
+        const withMismatch = new Int16Array(64);
+        withMismatch[0] = -700 + i * 13;
+        withMismatch[63] = i % 2 ? 1 : -1;
+        cases.push(withMismatch);
+    }
+    // Deliberately sparse row patterns, to cover every activeCount from 1 to 8.
+    for (let rows = 1; rows <= 8; rows++) {
+        const b = new Int16Array(64);
+        for (let y = 0; y < rows; y++) {
+            for (let x = 0; x < 8; x++) b[y * 8 + x] = random(400);
+        }
+        cases.push(b);
+    }
+
+    const out = new Int16Array(64);
+    for (const block of cases) {
+        let nonZero = 0;
+        let last = -1;
+        for (let i = 0; i < 64; i++) {
+            if (block[i] !== 0) { nonZero++; last = i; }
+        }
+        idct(block, out, nonZero, last);
+        assert.deepEqual(
+            Array.from(out),
+            Array.from(direct(block)),
+            `butterfly differs from the direct transform for block [${Array.from(block).join(',')}]`
+        );
+    }
+});
 
 const COS = (() => {
     const t = new Float64Array(64);

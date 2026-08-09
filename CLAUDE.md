@@ -73,7 +73,15 @@ traps, all of which produced confident wrong answers here before being caught:
   does not read close to 0%, the harness is measuring itself.
 
 Prefer measuring a component directly over inferring it from a whole-stream number. The IDCT
-changes that looked like nothing at stream level were 3-14% when timed on captured blocks.
+changes that looked like nothing at stream level were 3-14% when timed on captured blocks. When
+a component looks expensive, ablate it before rewriting it: deliberately breaking the IDCT's
+scaling, saturation and multiplies in turn split its cost 29 / 21 / 47, which is what justified
+rewriting the transform rather than tuning around it.
+
+**Do not conclude "this cannot be made faster" from a throttled measurement.** That was written
+into the README once, on numbers taken at base clock, and the change it ruled out turned out to
+be worth 15-21%. Check `CurrentClockSpeed` against `MaxClockSpeed` before drawing a conclusion
+that closes off work.
 
 ## Style
 
