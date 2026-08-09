@@ -33,7 +33,9 @@
 <div id="drop">
     Drop an MPEG-2 file here, or <label style="text-decoration:underline;cursor:pointer">
     choose one<input id="file" type="file" class="hidden"></label><br>
-    <small>elementary stream (.m2v), program stream (.mpg/.vob), or pixel data extracted from DICOM</small>
+    <small>elementary stream (.m2v), program stream (.mpg/.vob), or pixel data extracted from DICOM</small><br>
+    <small><label><input id="useWorker" type="checkbox"> decode in a worker
+    (keeps the page responsive on HD, where one group takes about half a second)</label></small>
 </div>
 
 <div id="player" class="hidden">
@@ -50,6 +52,7 @@
         <dt>Size</dt><dd id="size">-</dd>
         <dt>Frame rate</dt><dd id="rate">-</dd>
         <dt>Frames</dt><dd id="frames">-</dd>
+        <dt>Decoding on</dt><dd id="thread">-</dd>
         <dt>Decode speed</dt><dd id="fps">-</dd>
     </dl>
     <button id="exportFrame" style="margin-top:12px">Export current frame as PNG</button>
@@ -78,10 +81,12 @@ async function load(buffer, label) {
     errorBox.textContent = '';
     try {
         if (player) player.dispose();
-        player = new Mpeg2Player(el('canvas'), { loop: true });
+        const useWorker = el('useWorker').checked;
+        player = new Mpeg2Player(el('canvas'), { loop: true, useWorker });
         await player.load(new Uint8Array(buffer));
 
         el('player').classList.remove('hidden');
+        el('thread').textContent = player.worker ? 'worker' : 'main thread';
         el('container').textContent = player.container;
         el('size').textContent = `${player.width} x ${player.height}`;
         el('rate').textContent = `${player.frameRate.toFixed(3)} fps`;

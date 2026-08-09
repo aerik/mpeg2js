@@ -7,6 +7,11 @@ export { openStream } from './source.js';
 export { createRenderer, Canvas2dRenderer } from './render/renderer.js';
 export { frameToRgba } from './render/convert.js';
 
+// Off-thread decoding. WorkerDecoder is the main-thread half; DecoderSession is the worker
+// half, exported because it is where the logic lives and so where tests drive it.
+export { WorkerDecoder } from './worker/client.js';
+export { DecoderSession, frameFromMessage } from './worker/session.js';
+
 export { Frame, FramePool, LUMA_BORDER, CHROMA_BORDER } from './frame.js';
 export { idct } from './idct.js';
 export { BlockDecoder } from './block.js';

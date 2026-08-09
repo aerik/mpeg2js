@@ -41,8 +41,9 @@ frame index.
 | M5 | Rendering, player, seek | done |
 | M6 | Full MP@ML | done |
 | M7 | Transport Stream | done |
-| M8 | Performance pass | measured; 4x real time at SD, 1.1x at HD |
+| M8 | Performance pass | measured; SD real time, HD needs the worker |
 | M9 | MP@HL (DICOM 8.2.6) | done |
+| M10 | Off-thread decoding | done |
 
 ### Measured conformance
 
@@ -82,23 +83,48 @@ rather than being mistaken for coverage.
 
 ### Measured performance
 
-720x480 at 29.97 fps, the real DICOM content, single threaded on a desktop CPU:
+All three rows measured in one sitting, because they are not comparable otherwise: the same
+build on the same file measured 23.6 ms/frame one day and 47.7 the next, on a machine sitting
+at base clock instead of turbo. Treat the ratios between rows as the durable result and the
+absolute numbers as "this laptop, that afternoon".
 
-| | ms/frame | fps |
-|---|---|---|
-| Decode | 7.14 | 140 |
-| YUV to RGBA | 1.30 | - |
-| **Total** | **8.44** | **119** |
+| Content | Decode | YUV to RGBA | Total | Real time |
+|---|---|---|---|---|
+| 720x480 at 29.97 (the DICOM content) | 12.84 ms | 2.30 ms | 15.14 ms | **2.2x** |
+| 1280x720 at 60 | 18.14 ms | 6.03 ms | 24.17 ms | 0.7x |
+| 1920x1080 at 29.97 | 45.78 ms | 14.22 ms | 60.00 ms | 0.6x |
 
-That is **4x real time** with no GPU and no worker, so the decode-ahead buffering and WebGL
-paths sketched in the design are not currently needed.
+**Standard definition plays comfortably. High definition does not, and no amount of tuning
+inside the current design will change that** - 1080i needs a 4x speedup to reach real time and
+the whole colour conversion is only a quarter of the cost.
+
+What HD gets instead is the worker, so that falling behind stays a playback problem rather
+than becoming a frozen page. Measured in a browser on a 1080i clip, dragging the scrub bar
+across the stream:
+
+| | Worst main-thread stall |
+|---|---|
+| Main thread | 672 ms |
+| Worker | 47 ms |
+
+Where the decode time actually goes, profiled on 1080i: **IDCT 38%**, motion compensation
+19%, colour conversion 16%, coefficient decoding 12%.
+
+The IDCT number is the interesting one, and it resisted the obvious fixes. Its cost is not the
+~1000 multiply-accumulates per block: cutting those roughly threefold for the 60% of blocks
+that have only two non-zero rows moved whole-stream decoding by about 1%. Measured directly on
+60,000 captured blocks the transform runs at ~2.2 us each, which is close to what the operation
+count alone predicts, so the remaining win there is a different algorithm (a butterfly
+decomposition, roughly 4x fewer multiplies) rather than a better implementation of this one.
+That would change every output sample, so it needs re-validating against IEEE 1180 and the
+whole corpus rather than a hash comparison.
 
 ## Intended API
 
 ```js
 import { Mpeg2Player } from './src/index.js';
 
-const player = new Mpeg2Player(canvas, { loop: true, useWorker: true });
+const player = new Mpeg2Player(canvas, { loop: true });
 await player.load(arrayBufferOrUrl);
 
 // streaming playback
@@ -112,6 +138,16 @@ await player.renderFrame(42, canvas);
 // export is caller-side, so the library never holds a whole clip in memory
 const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.85));
 ```
+
+Pass `{ useWorker: true }` to decode off the main thread. It does not decode any faster, but a
+group of pictures at HD takes around half a second and that is half a second the page is
+otherwise frozen for. It changes one part of the contract: `getFrame` stays synchronous and so
+returns only what is already cached, and anything else is reached through `await
+player.prefetch(n)` or `await player.renderFrame(n)`. `player.worker` is null when the option
+was off or the environment has no `Worker`, so falling back needs no feature test of your own.
+
+The worker is a module worker, so it needs to be served over http rather than opened from
+`file://`.
 
 Ascending sequential access reuses decoder state, so exporting every frame is O(n). Random
 seeks decode from the nearest preceding I-frame, which for a typical 15-frame GOP costs up

@@ -20,7 +20,9 @@ Level, for the browser. Standalone library. Read `README.md` first, then
   depend on it now.
 - **Browser-clean and Node-testable.** No DOM, `self`, `window`, or `importScripts` at
   module top level in anything under `src/` except `src/render/*` and `src/worker/*`. The
-  decoder core must be loadable and testable in plain Node.
+  decoder core must be loadable and testable in plain Node. `src/worker/decoder.worker.js` is
+  the only file that touches `self`, and it is deliberately two lines of plumbing over
+  `session.js`, which holds the logic and runs under plain Node.
 - **No em-dashes or en-dashes** in code, comments, docs, or commit messages. ASCII hyphen
   only. This is a workspace-wide rule.
 
@@ -54,6 +56,24 @@ and the chroma motion vector rounding differs. Do not port MPEG-1 logic.
 - **Reference extraction passes `-vsync 0`.** Without it ffmpeg duplicates any picture with
   `repeat_first_field` and every comparison after the first repeat is off by one. See the
   end of `docs/conformance-checklist.md`; it cost real debugging time once already.
+
+## Measuring performance
+
+Absolute timings on this machine are not comparable across sessions: the same build on the
+same file measured 23.6 ms/frame one day and 47.7 the next, purely because the CPU was at base
+clock rather than turbo. Anything under about 5% is unreadable without care. Three specific
+traps, all of which produced confident wrong answers here before being caught:
+
+- **Two builds in one process are not a fair comparison.** With identical code on both sides,
+  the second module loaded ran 2.6-3.0% slower every time. Use one process per measurement.
+- **The machine warms up.** Eight successive runs of one build fell from 49 to 42 ms, so a
+  minimum statistic simply reports whichever build ran last. Interleave ABBA and discard the
+  first passes; `scratchpad` holds `ab.ps1` and `bench1.mjs` doing exactly that.
+- **Verify the calibration.** Run the harness with the same build on both sides first. If that
+  does not read close to 0%, the harness is measuring itself.
+
+Prefer measuring a component directly over inferring it from a whole-stream number. The IDCT
+changes that looked like nothing at stream level were 3-14% when timed on captured blocks.
 
 ## Style
 

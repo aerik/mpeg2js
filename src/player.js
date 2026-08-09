@@ -13,11 +13,13 @@
 import { openStream } from './source.js';
 import { Mpeg2Decoder } from './decoder.js';
 import { createRenderer } from './render/renderer.js';
+import { WorkerDecoder } from './worker/client.js';
 
 export class Mpeg2Player {
     /**
      * @param {HTMLCanvasElement} canvas
-     * @param {{loop?: boolean, renderer?: string, autoSize?: boolean}} [options]
+     * @param {{loop?: boolean, renderer?: string, autoSize?: boolean, useWorker?: boolean}}
+     *        [options]
      */
     constructor(canvas, options = {}) {
         this.canvas = canvas;
@@ -25,6 +27,16 @@ export class Mpeg2Player {
         this.loop = options.loop ?? false;
         /** Resize the canvas to the video's dimensions on load. */
         this.autoSize = options.autoSize ?? true;
+        /**
+         * Decode off the main thread.
+         *
+         * Off by default, because it changes the timing contract: getFrame stays synchronous
+         * and so can only return what is already cached, and callers reach anything else
+         * through prefetch or renderFrame. Worth it at HD, where decoding one group on the
+         * main thread blocks the page for around half a second.
+         */
+        this.useWorker = options.useWorker ?? false;
+        this.worker = null;
 
         this.renderer = null;
         this.index = null;
@@ -41,6 +53,8 @@ export class Mpeg2Player {
         // Frames of the most recently decoded group, keyed by display index.
         this._cache = new Map();
         this._cacheEntryPoint = -1;
+        /** Serialises worker decodes, which all write into the one cache. */
+        this._queue = Promise.resolve();
 
         this._rafHandle = null;
         this._playStart = 0;
@@ -66,9 +80,21 @@ export class Mpeg2Player {
         this.sequence = stream.index.sequence;
         this.container = stream.container;
 
-        this._cache.clear();
-        this._cacheEntryPoint = -1;
+        this._clearCache();
         this.currentFrame = 0;
+
+        if (this.useWorker && WorkerDecoder.isSupported()) {
+            this.worker = new WorkerDecoder(this.options);
+            this.worker.onDecodeError = (error) => {
+                if (this.onError) this.onError(error);
+            };
+            // The worker gets its own copy of the bytes. The index was already built here and
+            // the player needs it synchronously for entry point selection, so both sides hold
+            // the stream; the duplicate is the compressed input, not decoded frames.
+            await this.worker.load(data.slice());
+        } else if (this.useWorker) {
+            this.useWorker = false;
+        }
 
         if (this.canvas) {
             if (this.autoSize) {
@@ -105,6 +131,7 @@ export class Mpeg2Player {
      * @returns {Promise<void>} resolves once the frame has been drawn
      */
     async renderFrame(displayIndex, canvas) {
+        if (this.worker) await this.prefetch(displayIndex);
         const frame = this.getFrame(displayIndex);
         if (!frame) throw new RangeError(`frame ${displayIndex} is out of range`);
 
@@ -132,8 +159,76 @@ export class Mpeg2Player {
 
         if (this._cache.has(displayIndex)) return this._cache.get(displayIndex);
 
+        // With a worker there is nothing sensible to do synchronously: the frame is on the
+        // other thread. Returning null keeps this method honest rather than blocking, and
+        // prefetch or renderFrame is how a caller gets the frame it wants.
+        if (this.worker) return null;
+
         this._decodeGroupContaining(displayIndex);
         return this._cache.get(displayIndex) ?? null;
+    }
+
+    /**
+     * Make sure a frame is in the cache, decoding it off-thread if a worker is in use.
+     *
+     * Safe to call for a frame that is already cached, and safe to call repeatedly for the
+     * same group while a decode is in flight: the in-flight promise is shared rather than a
+     * second decode being started.
+     *
+     * @returns {Promise<boolean>} whether the frame ended up available
+     */
+    async prefetch(displayIndex) {
+        if (!this.index) throw new Error('no stream loaded');
+        if (displayIndex < 0 || displayIndex >= this.frameCount) return false;
+        if (this._cache.has(displayIndex)) return true;
+        if (!this.worker) return this.getFrame(displayIndex) !== null;
+
+        // Decodes are serialised rather than run concurrently. They all write into one cache,
+        // so two groups in flight at once interleave into it and the loser's frames are
+        // dropped, which surfaced as "frame N is out of range" from renderFrame when a user
+        // dragged the scrub bar. Dragging a scrub bar is the normal case, not an edge case.
+        const run = async () => {
+            // The queue may have filled the cache while this call was waiting its turn.
+            if (this._cache.has(displayIndex)) return true;
+            const group = this._groupContaining(displayIndex);
+            if (this._cacheEntryPoint !== group.byteOffset) {
+                await this._decodeGroupInWorker(group);
+            }
+            return this._cache.has(displayIndex);
+        };
+
+        const chained = this._queue.then(run, run);
+        // Keep the chain alive whatever happens, or one failed decode stalls every later one.
+        this._queue = chained.then(
+            () => {},
+            () => {}
+        );
+        return chained;
+    }
+
+    async _decodeGroupInWorker(group) {
+        const pending = new Map();
+        let emitted = 0;
+
+        await this.worker.decode({ offset: group.byteOffset, limit: group.count }, (frame) => {
+            pending.set(group.displayIndex + emitted, frame);
+            emitted++;
+        });
+
+        // Swap the cache only once the group is complete, so a failed decode leaves the
+        // previous group intact rather than a half-filled one.
+        this._clearCache();
+        this._cacheEntryPoint = group.byteOffset;
+        for (const [index, frame] of pending) this._cache.set(index, frame);
+    }
+
+    /** Release worker-owned buffers before dropping the frames that hold them. */
+    _clearCache() {
+        if (this.worker) {
+            for (const frame of this._cache.values()) this.worker.release(frame);
+        }
+        this._cache.clear();
+        this._cacheEntryPoint = -1;
     }
 
     /**
@@ -163,7 +258,7 @@ export class Mpeg2Player {
     }
 
     /**
-     * Decode the group of pictures containing `displayIndex` into the cache.
+     * Which group of pictures to decode to reach `displayIndex`, and how much of it.
      *
      * Decoding starts at the latest entry point that is not after the target in DISPLAY
      * order. That distinction matters: with an open group of pictures, the B pictures at
@@ -171,9 +266,10 @@ export class Mpeg2Player {
      * decoding the PREVIOUS entry point, not their own.
      *
      * Frames then arrive in display order starting at the entry point's I frame, so
-     * emission order maps onto display indices by simple counting from there.
+     * emission order maps onto display indices by simple counting from there. Both the
+     * main-thread and worker paths use this, so that rule has one home.
      */
-    _decodeGroupContaining(displayIndex) {
+    _groupContaining(displayIndex) {
         const entries = this._entryPointList();
 
         let chosen = entries[0];
@@ -185,9 +281,20 @@ export class Mpeg2Player {
         // The group runs until the next entry point begins, in display order.
         const next = entries.find((e) => e.displayIndex > chosen.displayIndex);
         const endDisplayIndex = next ? next.displayIndex : this.frameCount;
-        const count = Math.max(1, endDisplayIndex - chosen.displayIndex);
 
-        this._cache.clear();
+        return {
+            byteOffset: chosen.byteOffset,
+            displayIndex: chosen.displayIndex,
+            count: Math.max(1, endDisplayIndex - chosen.displayIndex),
+        };
+    }
+
+    /** Decode the group containing `displayIndex` into the cache, on this thread. */
+    _decodeGroupContaining(displayIndex) {
+        const chosen = this._groupContaining(displayIndex);
+        const count = chosen.count;
+
+        this._clearCache();
         this._cacheEntryPoint = chosen.byteOffset;
 
         let emitted = 0;
@@ -266,6 +373,13 @@ export class Mpeg2Player {
                     this.renderer.draw(frame, this.width, this.height);
                     this.currentFrame = wanted;
                     if (this.onFrameRendered) this.onFrameRendered(wanted, frame);
+                } else if (this.worker) {
+                    // Not decoded yet. Ask for it and keep the previous frame on screen
+                    // rather than waiting, which is the entire point of the worker: playback
+                    // that cannot keep up should fall behind, not freeze the page.
+                    this.prefetch(wanted).catch((error) => {
+                        if (this.onError) this.onError(error);
+                    });
                 }
             } catch (error) {
                 this.playing = false;
@@ -281,7 +395,11 @@ export class Mpeg2Player {
         this.pause();
         if (this.renderer) this.renderer.dispose();
         this.renderer = null;
-        this._cache.clear();
+        this._clearCache();
+        if (this.worker) {
+            this.worker.dispose();
+            this.worker = null;
+        }
     }
 }
 

@@ -50,11 +50,24 @@ const COLUMN_DIVISOR = 1 << COLUMN_SHIFT;
  * 2. `>>` coerces to int32. At this precision the theoretical worst-case column sum exceeds
  *    2^31, so a shift could wrap. Dividing keeps the arithmetic in doubles, which are exact
  *    well beyond the range involved here.
+ *
+ * There are two of these rather than one function taking the divisor, and that is the single
+ * largest win in this file. With the divisor as a parameter it is a runtime value, so the
+ * engine has to emit a real double division; as a literal constant it folds into a
+ * multiplication by the reciprocal. A power of two reciprocal is exact, so the results are
+ * bit-identical. It runs around 128 times per block, which is why it outweighs the ~1000
+ * multiply-accumulates the transform itself performs.
  */
-function scaleRound(sum, divisor, round) {
+function scaleRow(sum) {
     return sum >= 0
-        ? Math.floor((sum + round) / divisor)
-        : -Math.floor((round - sum) / divisor);
+        ? Math.floor((sum + ROW_ROUND) / ROW_DIVISOR)
+        : -Math.floor((ROW_ROUND - sum) / ROW_DIVISOR);
+}
+
+function scaleColumn(sum) {
+    return sum >= 0
+        ? Math.floor((sum + COLUMN_ROUND) / COLUMN_DIVISOR)
+        : -Math.floor((COLUMN_ROUND - sum) / COLUMN_DIVISOR);
 }
 
 /** Annex A saturates IDCT output to this range. */
@@ -80,6 +93,23 @@ export const IDCT_BASIS = (() => {
 
 /** Scratch for the row pass. Module-level so the hot path allocates nothing. */
 const intermediate = new Int32Array(64);
+
+/**
+ * Which rows of `intermediate` carry data, filled by the row pass and read by the column pass.
+ *
+ * This is where nearly all of the transform's cost is decided, and the reason is mismatch
+ * control. It toggles the low bit of the last coefficient whenever the block's sum is even, so
+ * roughly half of all blocks end up with a lone coefficient sitting at raster index 63. That
+ * one coefficient is in the last row, which is why measured over a 1920x1080 stream:
+ *
+ *   - the DC-only shortcut below fires on 0.8% of blocks, not the majority the design expected
+ *   - 59.5% of blocks have exactly two non-zero rows, and they are rows 0 and 7
+ *   - only 27.4% are dense (0.4% on the real DICOM content)
+ *
+ * So the useful sparsity is not "how many coefficients" but "which rows", and it survives
+ * mismatch control where every other shortcut does not.
+ */
+const activeRows = new Int32Array(8);
 
 function saturate(value) {
     if (value < IDCT_OUTPUT_MIN) return IDCT_OUTPUT_MIN;
@@ -108,43 +138,52 @@ export function idct(block, out, nonZeroCount = -1, lastNonZero = -1) {
         //
         // Basis column u=0 is constant across x, so a single coefficient serves both passes.
         const basis = IDCT_BASIS[0];
-        const rowValue = scaleRound(basis * block[0], ROW_DIVISOR, ROW_ROUND);
-        const dc = saturate(scaleRound(basis * rowValue, COLUMN_DIVISOR, COLUMN_ROUND));
+        const rowValue = scaleRow(basis * block[0]);
+        const dc = saturate(scaleColumn(basis * rowValue));
         out.fill(dc);
         return out;
     }
 
-    // Row pass.
+    // Row pass. Rows that contribute nothing are left out of activeRows rather than zeroed,
+    // so the column pass never reads them and the stale values they still hold cost nothing.
+    let activeCount = 0;
+
     for (let y = 0; y < 8; y++) {
         const row = y << 3;
+        const dc = block[row];
+        const ac =
+            block[row + 1] |
+            block[row + 2] |
+            block[row + 3] |
+            block[row + 4] |
+            block[row + 5] |
+            block[row + 6] |
+            block[row + 7];
 
-        // A row of all zeros contributes nothing, and skipping it is a large win on the
-        // sparse blocks that dominate real streams.
-        if (
-            (block[row] |
-                block[row + 1] |
-                block[row + 2] |
-                block[row + 3] |
-                block[row + 4] |
-                block[row + 5] |
-                block[row + 6] |
-                block[row + 7]) === 0
-        ) {
-            intermediate[row] = 0;
-            intermediate[row + 1] = 0;
-            intermediate[row + 2] = 0;
-            intermediate[row + 3] = 0;
-            intermediate[row + 4] = 0;
-            intermediate[row + 5] = 0;
-            intermediate[row + 6] = 0;
-            intermediate[row + 7] = 0;
+        if (ac === 0) {
+            if (dc === 0) continue;
+
+            // Basis column u=0 is 0.5 * (1/sqrt2) * cos(0) for every x, so a row holding only
+            // its first coefficient transforms to a constant row. Splitting the zero test into
+            // "first coefficient" and "the rest" costs nothing over testing all eight at once
+            // and catches this, which is the row 0 of every block in the dominant case above.
+            const value = scaleRow(IDCT_BASIS[0] * dc);
+            intermediate[row] = value;
+            intermediate[row + 1] = value;
+            intermediate[row + 2] = value;
+            intermediate[row + 3] = value;
+            intermediate[row + 4] = value;
+            intermediate[row + 5] = value;
+            intermediate[row + 6] = value;
+            intermediate[row + 7] = value;
+            activeRows[activeCount++] = y;
             continue;
         }
 
         for (let x = 0; x < 8; x++) {
             const b = x << 3;
             const sum =
-                IDCT_BASIS[b] * block[row] +
+                IDCT_BASIS[b] * dc +
                 IDCT_BASIS[b + 1] * block[row + 1] +
                 IDCT_BASIS[b + 2] * block[row + 2] +
                 IDCT_BASIS[b + 3] * block[row + 3] +
@@ -152,24 +191,60 @@ export function idct(block, out, nonZeroCount = -1, lastNonZero = -1) {
                 IDCT_BASIS[b + 5] * block[row + 5] +
                 IDCT_BASIS[b + 6] * block[row + 6] +
                 IDCT_BASIS[b + 7] * block[row + 7];
-            intermediate[row + x] = scaleRound(sum, ROW_DIVISOR, ROW_ROUND);
+            intermediate[row + x] = scaleRow(sum);
         }
+        activeRows[activeCount++] = y;
     }
 
-    // Column pass.
+    // Column pass, summing only over the rows that carry data. Dropping terms that are exactly
+    // zero cannot change the result: these are integer products accumulated well inside the
+    // range a double represents exactly, so the output stays bit-identical to summing all
+    // eight. The one and two row cases are written out rather than looped because between them
+    // they are 61.6% of blocks at HD and 38.8% on the real DICOM content.
+    if (activeCount === 0) {
+        out.fill(0);
+        return out;
+    }
+
+    if (activeCount === 1) {
+        const v0 = activeRows[0];
+        const i0 = v0 << 3;
+        for (let x = 0; x < 8; x++) {
+            const s0 = intermediate[i0 + x];
+            for (let y = 0; y < 8; y++) {
+                out[(y << 3) + x] = saturate(scaleColumn(IDCT_BASIS[(y << 3) + v0] * s0));
+
+            }
+        }
+        return out;
+    }
+
+    if (activeCount === 2) {
+        const v0 = activeRows[0];
+        const v1 = activeRows[1];
+        const i0 = v0 << 3;
+        const i1 = v1 << 3;
+        for (let x = 0; x < 8; x++) {
+            const s0 = intermediate[i0 + x];
+            const s1 = intermediate[i1 + x];
+            for (let y = 0; y < 8; y++) {
+                const b = y << 3;
+                out[b + x] = saturate(scaleColumn(IDCT_BASIS[b + v0] * s0 + IDCT_BASIS[b + v1] * s1));
+
+            }
+        }
+        return out;
+    }
+
     for (let x = 0; x < 8; x++) {
         for (let y = 0; y < 8; y++) {
             const b = y << 3;
-            const sum =
-                IDCT_BASIS[b] * intermediate[x] +
-                IDCT_BASIS[b + 1] * intermediate[8 + x] +
-                IDCT_BASIS[b + 2] * intermediate[16 + x] +
-                IDCT_BASIS[b + 3] * intermediate[24 + x] +
-                IDCT_BASIS[b + 4] * intermediate[32 + x] +
-                IDCT_BASIS[b + 5] * intermediate[40 + x] +
-                IDCT_BASIS[b + 6] * intermediate[48 + x] +
-                IDCT_BASIS[b + 7] * intermediate[56 + x];
-            out[(y << 3) + x] = saturate(scaleRound(sum, COLUMN_DIVISOR, COLUMN_ROUND));
+            let sum = 0;
+            for (let i = 0; i < activeCount; i++) {
+                const v = activeRows[i];
+                sum += IDCT_BASIS[b + v] * intermediate[(v << 3) + x];
+            }
+            out[b + x] = saturate(scaleColumn(sum));
         }
     }
 
