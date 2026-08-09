@@ -148,9 +148,12 @@ export class Mpeg2Decoder {
                     // closed_gop=0 at a random access point, or broken_link=1 after an
                     // edit, means the leading B pictures reference a frame that was never
                     // decoded. Drop them rather than predicting from grey.
-                    if (this.gop.brokenLink || (!this.gop.closedGop && !this.newerReference)) {
-                        this._dropLeadingB = true;
-                    }
+                    //
+                    // Assigned, not merely set: a group entered with a reference already in
+                    // hand must CLEAR a flag armed by an earlier random access entry.
+                    this._dropLeadingB =
+                        this.gop.brokenLink ||
+                        (!this.gop.closedGop && !this.newerReference);
                 } else if (code === PICTURE_START_CODE) {
                     pictureOpen = this._finishPicture(pictureOpen);
                     if (!sequenceValidated) {
@@ -225,21 +228,37 @@ export class Mpeg2Decoder {
         const isSecondField =
             isField && this._pendingFieldFrame !== null && this._pendingFieldParity !== parity;
 
-        if (type === PICTURE_TYPE_B && this._dropLeadingB) {
-            // Nothing to predict from. Decode nothing and emit nothing.
-            this.currentFrame = null;
-            this.stats.pictures++;
-            this.stats.skippedPictures++;
-            return;
+        if (type === PICTURE_TYPE_B) {
+            // The leading B pictures of an open group predict forward from the picture
+            // before that group, which was never decoded when the group is reached by
+            // seeking. Drop them: they display ahead of this group's I picture, so a player
+            // that seeked here does not want them, and predicting them from whatever the
+            // recycled buffer held is worse than a missing frame.
+            //
+            // They come AFTER the I picture in coded order while displaying BEFORE it,
+            // which is precisely why this flag cannot be cleared when the I picture
+            // arrives. Clearing it there leaves every leading B picture in the stream
+            // throwing on its missing reference, and each one takes its whole run of slices
+            // down with it. Output order survives, because a thrown picture emits nothing
+            // just as a dropped one does, so the damage is thousands of spurious errors and
+            // wasted work rather than wrong pixels. That is exactly the kind of fault that
+            // hides until someone watches the error callback.
+            if (this._dropLeadingB) {
+                this.currentFrame = null;
+                this.stats.pictures++;
+                this.stats.skippedPictures++;
+                return;
+            }
+            // A B picture always needs its backward reference. It does NOT always need a
+            // forward one: in a closed group the leading B pictures use backward prediction
+            // only, and are perfectly decodable with nothing before them. A macroblock that
+            // asks for forward prediction anyway is caught in the slice layer.
+            if (!this.newerReference) {
+                throw new BitstreamError('B picture with no backward reference', offset);
+            }
         }
         if (type === PICTURE_TYPE_P && !this.newerReference && !isSecondField) {
             throw new BitstreamError('P picture with no reference frame', offset);
-        }
-        if (type === PICTURE_TYPE_B && (!this.olderReference || !this.newerReference)) {
-            throw new BitstreamError('B picture with incomplete references', offset);
-        }
-        if (type === PICTURE_TYPE_I) {
-            this._dropLeadingB = false;
         }
 
         // Field pairing. Two field pictures of complementary parity share one frame
@@ -333,6 +352,12 @@ export class Mpeg2Decoder {
         if (this.newerReference) this._emit(this.newerReference);
         this.olderReference = this.newerReference;
         this.newerReference = frame;
+
+        // Both slots are populated, so the group entered by seeking is now fully anchored
+        // and any later B picture short of a reference is a real fault rather than a random
+        // access artefact. This is what stops the drop flag from swallowing the ordinary B
+        // pictures further into the same group.
+        if (this.olderReference && this.newerReference) this._dropLeadingB = false;
         return false;
     }
 

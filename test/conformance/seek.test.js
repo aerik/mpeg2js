@@ -111,6 +111,46 @@ test('frame indices outside the stream return null rather than throwing', (t) =>
     assert.ok(player.getFrame(player.frameCount - 1), 'the last frame must be reachable');
 });
 
+test('seeking through a whole stream reports no decode errors', (t) => {
+    // Pixel equality alone does not catch this class of fault, and this file used to pass
+    // every other test here while raising 1426 errors on a single 357 frame clip.
+    //
+    // The leading B pictures of an open group display before that group's I picture but are
+    // coded after it. Entering the group by seeking leaves them without their forward
+    // reference, and they must be dropped. When instead they threw, every one of their
+    // slices threw as well, yet a thrown picture emits nothing exactly as a dropped one
+    // does, so output order and pixels stayed perfect and only the error callback knew.
+    //
+    // Assert on the errors, not just the samples.
+    const candidates = ['gen-ipb.m2v', 'mm-short.mpg', 't.mpg'];
+    const real = fs.existsSync(FIXTURES)
+        ? fs.readdirSync(FIXTURES).filter((f) => /^1\.2\.\d.*\.mpg$/.test(f))
+        : [];
+    if (real.length > 0) candidates.push(real[0]);
+
+    let ran = 0;
+    for (const name of candidates) {
+        const file = fixture(name);
+        if (!file) continue;
+        ran++;
+
+        const player = headlessPlayer(file);
+        const errors = [];
+        player.onError = (error) => errors.push(error.message);
+
+        for (let index = 0; index < player.frameCount; index++) {
+            assert.ok(player.getFrame(index), `${name}: frame ${index} should be reachable`);
+        }
+
+        assert.deepEqual(
+            [...new Set(errors)],
+            [],
+            `${name}: seeking produced ${errors.length} decode errors`
+        );
+    }
+    if (ran === 0) t.skip('no fixtures built; run "npm run fixtures"');
+});
+
 test('real DICOM content is seekable across its whole length', (t) => {
     const real = fs.existsSync(FIXTURES)
         ? fs.readdirSync(FIXTURES).filter((f) => /^1\.2\.\d.*\.mpg$/.test(f))
