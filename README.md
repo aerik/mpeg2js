@@ -153,6 +153,45 @@ Ascending sequential access reuses decoder state, so exporting every frame is O(
 seeks decode from the nearest preceding I-frame, which for a typical 15-frame GOP costs up
 to ~14 extra frame decodes.
 
+### Decoding happens in group-sized batches
+
+Worth knowing before you tune anything, because it explains what playback looks like.
+
+MPEG-2 has no per-frame random access, so the player never decodes a single frame: reaching
+frame *n* decodes the whole group of pictures containing it. Three things follow.
+
+- **The cache holds one group.** Each decode clears it first, so there is no history and
+  crossing a boundary in either direction costs a full group: roughly 150 ms at SD, 550 ms at
+  1080i. Stepping back one frame across a boundary re-decodes twelve.
+- **Playback follows the wall clock, not the decoder.** The player asks for the frame that
+  should be showing by now, so a decoder that cannot keep up drops frames instead of running
+  slow. That is what a video player should do, and it is why sub-real-time content looks jumpy
+  rather than merely slow. With a worker the previous frame stays on screen during a group
+  decode, so it reads as freeze-then-jump.
+- **Nothing is decoded ahead.** Prefetching happens when a frame is wanted, so a group boundary
+  always costs full price rather than being hidden behind the frames before it.
+
+Smooth HD playback therefore wants a caller-side cache rather than a faster decoder. Which
+leads to the one rule that will bite you:
+
+### Frames are borrowed, not owned
+
+**Do not keep a frame past the next decode.** On the main thread frames come from a pool and
+are recycled; with a worker they are transferred buffers that get handed back and *detached*.
+A reference held across a group boundary silently becomes another frame's pixels, or a
+zero-length buffer. Copy the planes, or convert to RGBA or an encoded still, before storing
+anything.
+
+Sizes for a 358-frame 720x480 clip, which is why the library does not cache for you:
+
+| Kept as | Size |
+|---|---|
+| YUV 4:2:0 | 177 MB |
+| RGBA | 472 MB |
+| JPEG stills | ~18 MB |
+
+At 1080i a frame is about 3.1 MB of YUV, so a 300-frame clip is ~930 MB raw. Encode as you go.
+
 ## Supported
 
 - MPEG-2 video, ISO/IEC 13818-2 / ITU-T H.262, **Main and Simple Profile**, 4:2:0, at every

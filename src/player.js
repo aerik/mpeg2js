@@ -9,6 +9,29 @@
 // preceding entry point, so a whole group of pictures is decoded and cached at once. Random
 // access within that group is then free, and ascending sequential access decodes each group
 // exactly once, which keeps a full export linear rather than quadratic.
+//
+// Three consequences of decoding in group-sized batches, all of them visible during playback
+// and none of them a fault:
+//
+//  1. The cache holds ONE group. Every decode clears it first, so there is no history and
+//     crossing a group boundary in either direction costs a full group decode, roughly 150 ms
+//     at standard definition and 550 ms at 1080i. Stepping back one frame over a boundary
+//     re-decodes twelve.
+//  2. Playback is driven by the wall clock, not by how fast frames arrive. _tick asks for the
+//     frame that SHOULD be showing by now, so a decoder that cannot keep up drops frames
+//     rather than running slow. That is the right behaviour for a video player and it is why
+//     sub-real-time content looks jumpy rather than merely slow.
+//  3. Nothing is decoded ahead. prefetch runs when a frame is actually wanted, so a group
+//     boundary always costs full price instead of being hidden behind the frames before it.
+//     The decode-ahead ring buffer in the original design was never built; a caller that wants
+//     smooth playback of HD should cache frames itself (see the note on frame lifetime below).
+//
+// FRAME LIFETIME. Frames handed out by getFrame are borrowed, never owned. On the main thread
+// they come from a FramePool and are recycled by the next group decode; with a worker they are
+// transferred buffers, and _clearCache hands them back, which DETACHES them. Either way a
+// reference kept across a group boundary silently turns into another frame's pixels or into a
+// zero-length buffer. Copy the planes out, or convert to RGBA or an encoded still, before
+// keeping anything.
 
 import { openStream } from './source.js';
 import { Mpeg2Decoder } from './decoder.js';
@@ -171,9 +194,14 @@ export class Mpeg2Player {
     /**
      * Make sure a frame is in the cache, decoding it off-thread if a worker is in use.
      *
-     * Safe to call for a frame that is already cached, and safe to call repeatedly for the
-     * same group while a decode is in flight: the in-flight promise is shared rather than a
-     * second decode being started.
+     * Safe to call for a frame that is already cached, and safe to call repeatedly while a
+     * decode is in flight: calls queue behind each other and each re-checks the cache when its
+     * turn comes, so a group already decoded by an earlier call is not decoded again.
+     *
+     * Requests are served in order rather than coalesced, so dragging a scrub bar faster than
+     * the decoder can follow builds a backlog and the picture lags behind the handle before
+     * catching up. Correct, but not the nicest behaviour; coalescing to the newest request
+     * would be the fix.
      *
      * @returns {Promise<boolean>} whether the frame ended up available
      */
