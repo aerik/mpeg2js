@@ -145,15 +145,20 @@ export class Mpeg2Decoder {
                     }
                 } else if (code === GROUP_START_CODE) {
                     parseGopHeader(reader, this.gop);
-                    // closed_gop=0 at a random access point, or broken_link=1 after an
-                    // edit, means the leading B pictures reference a frame that was never
-                    // decoded. Drop them rather than predicting from grey.
+                    // Entering a group with no reference in hand means this is where decoding
+                    // began, so the group's leading B pictures belong to a group that was
+                    // never decoded and must be dropped.
+                    //
+                    // closed_gop is deliberately NOT consulted. It says those B pictures do
+                    // not predict across the group boundary, so they could be decoded from
+                    // this group's I picture alone. It does not say they belong to this
+                    // group: they still DISPLAY before its I picture. A caller who started
+                    // decoding here asked for this group, and emitting two frames that
+                    // belong before it shifts every frame that follows.
                     //
                     // Assigned, not merely set: a group entered with a reference already in
                     // hand must CLEAR a flag armed by an earlier random access entry.
-                    this._dropLeadingB =
-                        this.gop.brokenLink ||
-                        (!this.gop.closedGop && !this.newerReference);
+                    this._dropLeadingB = this.gop.brokenLink || !this.newerReference;
                 } else if (code === PICTURE_START_CODE) {
                     pictureOpen = this._finishPicture(pictureOpen);
                     if (!sequenceValidated) {
@@ -243,18 +248,17 @@ export class Mpeg2Decoder {
             // just as a dropped one does, so the damage is thousands of spurious errors and
             // wasted work rather than wrong pixels. That is exactly the kind of fault that
             // hides until someone watches the error callback.
-            if (this._dropLeadingB) {
+            // Incomplete references identify the leading B pictures exactly: they are the
+            // only B pictures reached before this group's second reference picture has been
+            // decoded. Decoding forward from the start of a stream never produces one.
+            if (!this.olderReference || !this.newerReference) {
+                if (!this._dropLeadingB) {
+                    throw new BitstreamError('B picture with incomplete references', offset);
+                }
                 this.currentFrame = null;
                 this.stats.pictures++;
                 this.stats.skippedPictures++;
                 return;
-            }
-            // A B picture always needs its backward reference. It does NOT always need a
-            // forward one: in a closed group the leading B pictures use backward prediction
-            // only, and are perfectly decodable with nothing before them. A macroblock that
-            // asks for forward prediction anyway is caught in the slice layer.
-            if (!this.newerReference) {
-                throw new BitstreamError('B picture with no backward reference', offset);
             }
         }
         if (type === PICTURE_TYPE_P && !this.newerReference && !isSecondField) {

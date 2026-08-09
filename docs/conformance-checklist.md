@@ -274,6 +274,22 @@ are the expensive ones, because they pass a visual check.
 - Two field pictures with complementary structure share one frame buffer. A mismatched or
   missing second field means loss: conceal rather than crash, and never emit a half-decoded
   frame.
+- **SILENT.** When decoding begins part way into a stream, the group's leading B pictures
+  must be DROPPED, and `closed_gop` must not be consulted in that decision. The flag says
+  those pictures do not predict across the group boundary, so they can be decoded from this
+  group alone. It does not say they belong to this group: they still *display* before its I
+  picture. Emitting them hands back frames belonging to the previous group and shifts every
+  frame after a seek. Nothing looks wrong - no error, correct pixels, correct count, only
+  the mapping is off, and only from the second group onward.
+- **The drop flag cannot be cleared when the I picture arrives.** Leading B pictures are
+  coded *after* the I picture they display before, so clearing it there disarms it exactly
+  one picture too early. Clear it when both reference slots are populated instead, which is
+  the moment the group is properly anchored. Getting this wrong throws on every leading B
+  picture and takes its whole run of slices with it - thousands of errors, and still no
+  wrong pixels, because a thrown picture emits nothing just as a dropped one does.
+- Incomplete references identify the leading B pictures exactly: they are the only B
+  pictures reached before a group's second reference picture. Decoding forward from the
+  start of a stream never produces one.
 - Frame counts must come from the decoder's own picture count. In the DICOM corpus, the
   container's `NumberOfFrames` overcounts the coded pictures in all three files.
 

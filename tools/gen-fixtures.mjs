@@ -55,6 +55,33 @@ const FIXTURES_SPEC = [
         args: [...source(), ...BASE, '-g', '12', '-bf', '2'],
     },
     {
+        name: 'gen-closed-gop.m2v',
+        covers:
+            'closed_gop=1 on EVERY group, not just the first. ffmpeg leaves interior ' +
+            'groups open by default, so without this flag the whole corpus only ever ' +
+            'exercises closed_gop on group zero, and the flag is read but never acted on ' +
+            'anywhere it matters. Seeking is what this catches: the leading B pictures of ' +
+            'a closed group are decodable from that group alone, yet they still DISPLAY ' +
+            'before its I picture, so emitting them shifts every frame after a seek.',
+        // ffmpeg refuses +cgop unless scene change detection is disabled ("closed gop with
+        // scene change detection are not supported yet"), hence the scene threshold.
+        args: [
+            ...source(), ...BASE,
+            '-g', '12', '-bf', '2', '-flags', '+cgop', '-sc_threshold', '1000000000',
+        ],
+    },
+    {
+        name: 'gen-closed-gop-leading-b.m2v',
+        covers:
+            'closed_gop=1 on a group that still opens with B pictures displaying BEFORE ' +
+            'its I picture. Real encoders emit this; ffmpeg cannot, so the flag is patched ' +
+            'in after encoding. Seeking is what it catches: those B pictures belong to the ' +
+            'previous group, and emitting them shifts every frame after the seek by two ' +
+            'while raising no error and decoding no wrong pixels.',
+        args: [...source(), ...BASE, '-g', '12', '-bf', '2'],
+        patch: setClosedGopOnEveryGroup,
+    },
+    {
         name: 'gen-long-p-chain.m2v',
         covers:
             'One I frame then a long P chain. The drift test: mismatch-control, dequant ' +
@@ -137,12 +164,39 @@ function generate(spec, force) {
 
     try {
         run(ffmpeg, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        if (spec.patch) spec.patch(dest);
     } catch (err) {
         // Do not leave a truncated or empty file behind for the next run to trust.
         fs.rmSync(dest, { force: true });
         throw err;
     }
     return { ...spec, status: 'generated', bytes: fs.statSync(dest).size };
+}
+
+/**
+ * Set closed_gop on every group header of an already-encoded stream.
+ *
+ * ffmpeg's own +cgop produces closed groups with NO leading B pictures, because it moves
+ * the B pictures after the I picture in display order too. Real encoders emit the other
+ * combination: closed_gop set while the group still opens with B pictures that display
+ * before its I picture. That combination is what breaks a decoder that treats closed_gop as
+ * permission to decode and emit those B pictures when seeking, and no ffmpeg setting
+ * produces it, so the flag is patched in afterwards.
+ *
+ * group_of_pictures_header is time_code(25) closed_gop(1) broken_link(1), so closed_gop is
+ * bit 25 of the header payload: the second-most-significant bit of its fourth byte.
+ */
+function setClosedGopOnEveryGroup(file) {
+    const data = fs.readFileSync(file);
+    let groups = 0;
+    for (let at = 0; at + 8 <= data.length; at++) {
+        if (data[at] === 0 && data[at + 1] === 0 && data[at + 2] === 1 && data[at + 3] === 0xb8) {
+            data[at + 7] |= 0x40;
+            groups++;
+        }
+    }
+    if (groups === 0) throw new Error('no group headers found to patch');
+    fs.writeFileSync(file, data);
 }
 
 function main() {

@@ -69,11 +69,25 @@ false confidence.
 
 Concealment motion vectors are covered by `tcela-6.bits`.
 
+`gen-closed-gop-leading-b.m2v` is encoded open and then has `closed_gop` patched on in
+every group header, because ffmpeg will not produce the shape that matters. Its own
+`+cgop` moves the B pictures after the I picture in display order too, so no *leading* B
+pictures survive. Real encoders emit the other combination, and it is the one that breaks
+seeking. See "Known gaps" for what the patched fixture can and cannot prove.
+
 ## Known gaps
 
 - **Dual prime inside a frame picture** is reached by nothing. All dual prime in the corpus
   is in field pictures, and ffmpeg cannot encode the frame variant. The branch shares its
   arithmetic with the verified field path, but is not itself exercised.
+- **A truthful closed group with leading B pictures.** `gen-closed-gop-leading-b.m2v`
+  claims `closed_gop=1` but its leading B pictures still use forward prediction, because
+  only the flag was patched. That is enough to catch a decoder which treats the flag as
+  permission to decode them: it errors instead of dropping them, and the test asserts on
+  that. It is *not* enough to reproduce the full symptom. Where a stream's closed groups are
+  truthful, the leading B pictures decode in silence and shift the frame mapping after a
+  seek with no error at all. Reproducing that needs a real encoder's output; it was found
+  on a game capture that could not be added here.
 - `test422.m2v` did not download. Redundant: `hhi_burst_422_short.bits` covers the same
   must-fail 4:2:2 case.
 
