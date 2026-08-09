@@ -28,11 +28,15 @@ import {
 import { idct } from './idct.js';
 import { BlockDecoder } from './block.js';
 import {
+    E_BOTTOM_FROM_TOP,
+    E_TOP_FROM_BOTTOM,
     MV_FORMAT_FIELD,
     MV_FORMAT_FRAME,
     MotionState,
     chromaVector420,
+    decodeDmvector,
     decodeMotionVectorComponent,
+    dualPrimeComponent,
 } from './motion.js';
 import { addResidual, addResidualField, averageBlocks, predictBlock } from './mc.js';
 
@@ -165,6 +169,16 @@ export class SliceDecoder {
         this.quantiserScaleCode = 1;
         this.macroblocksDecoded = 0;
         this.skippedMacroblocks = 0;
+
+        // Coverage counters for the interlaced coding tools. These turn "does the corpus
+        // actually exercise this path?" into something a test can assert, rather than
+        // something inferred from a green board. Without them the likely outcome is a
+        // passing suite over a dual prime branch nothing ever executed.
+        this.fieldPictureMacroblocks = 0;
+        this.sixteenByEightMacroblocks = 0;
+        this.dualPrimeMacroblocks = 0;
+        /** Dual prime inside a frame picture, which no fixture in the corpus contains. */
+        this.dualPrimeFrameMacroblocks = 0;
 
         // Retained across macroblocks so a skipped B macroblock can repeat them.
         this._lastType = 0;
@@ -413,10 +427,10 @@ export class SliceDecoder {
         }
 
         if (motionType === MOTION_DUAL_PRIME) {
-            throw new BitstreamError(
-                'dual-prime prediction is not implemented yet',
-                reader.byteOffset
+            this._decodeDualPrimeMacroblock(
+                reader, address, sequence, picture, frame, references, hasPattern, dctType
             );
+            return;
         }
 
         if (isFieldPicture) {
@@ -629,6 +643,9 @@ export class SliceDecoder {
         // 16x8 codes two vectors per direction and field-based codes one (Table 6-18).
         const vectorCount = motionType === FIELD_MOTION_16X8 ? 2 : 1;
 
+        this.fieldPictureMacroblocks++;
+        if (vectorCount === 2) this.sixteenByEightMacroblocks++;
+
         if (hasForward) {
             for (let r = 0; r < vectorCount; r++) {
                 select[r * 2] = reader.read1();
@@ -705,6 +722,119 @@ export class SliceDecoder {
         // dct_type is absent in a field picture, so the blocks are always written as eight
         // consecutive field lines.
         this._addResidualBlocks(reader, sequence, picture, frame, cbp, mbX, mbY, 0);
+    }
+
+    /**
+     * Dual prime prediction (7.6.3.6, 7.6.5, 7.6.7.4).
+     *
+     * One field vector is coded. From it a second is derived for the opposite parity field,
+     * scaled for the different temporal distance and nudged by a differential vector of at
+     * most one half sample per component. Both predictions are formed and averaged.
+     *
+     * The point of it is cheap bidirectional-quality prediction in a stream with no B
+     * pictures, which is why it turns up in low delay and broadcast contribution encodes.
+     *
+     * A frame picture does this twice, once per field, giving four predictions; a field
+     * picture does it once. The scaling factor m differs between the two because a frame
+     * picture's fields sit at different distances from the reference frame, while in a field
+     * picture the same-parity reference is always two field periods away and the
+     * opposite-parity one always a single field period away, so m is 1.
+     */
+    _decodeDualPrimeMacroblock(
+        reader, address, sequence, picture, frame, references, hasPattern, dctType
+    ) {
+        if (picture.codingType !== PICTURE_TYPE_P) {
+            // 7.6.1: dual prime is defined only where there are no B pictures between the
+            // predicted and reference fields, which confines it to P pictures.
+            throw new BitstreamError(
+                'dual-prime prediction is only valid in P pictures',
+                reader.byteOffset
+            );
+        }
+        this.dualPrimeMacroblocks++;
+
+        const motion = this.motion;
+        const structure = picture.pictureStructure;
+
+        // dmvector is INTERLEAVED between the two vector components, not appended after
+        // them. Reading both components and then both differentials consumes the same number
+        // of bits and desynchronises nothing immediately, so the mistake survives until the
+        // vectors themselves are wrong.
+        const mvX = decodeMotionVectorComponent(
+            reader, motion, 0, 0, 0, picture.fCode[0][0], MV_FORMAT_FIELD, structure
+        );
+        const dmvX = decodeDmvector(reader);
+        const mvY = decodeMotionVectorComponent(
+            reader, motion, 0, 0, 1, picture.fCode[0][1], MV_FORMAT_FIELD, structure
+        );
+        const dmvY = decodeDmvector(reader);
+
+        // One coded vector, so both predictors track it (Tables 7-9 and 7-10).
+        motion.duplicateToSecond(0);
+
+        let cbp = 0;
+        if (hasPattern) {
+            cbp = VLC_CODED_BLOCK_PATTERN.decodeOrThrow(reader, 'coded_block_pattern');
+        }
+
+        const mbX = (address % sequence.mbWidth) * 16;
+        const mbY = Math.floor(address / sequence.mbWidth) * 16;
+
+        if (picture.isFramePicture) {
+            this.dualPrimeFrameMacroblocks++;
+
+            // Field distances from the reference frame depend on which field is displayed
+            // first: with top_field_first the current top field is one field period from the
+            // reference bottom field and the current bottom field is three from the
+            // reference top field, and the roles swap when the bottom field leads.
+            const mTopFromBottom = picture.topFieldFirst ? 1 : 3;
+            const mBottomFromTop = picture.topFieldFirst ? 3 : 1;
+
+            const oppositeX = [
+                dualPrimeComponent(mvX, mTopFromBottom, 0, dmvX),
+                dualPrimeComponent(mvX, mBottomFromTop, 0, dmvX),
+            ];
+            const oppositeY = [
+                dualPrimeComponent(mvY, mTopFromBottom, E_TOP_FROM_BOTTOM, dmvY),
+                dualPrimeComponent(mvY, mBottomFromTop, E_BOTTOM_FROM_TOP, dmvY),
+            ];
+
+            const forward = references.forward;
+            for (let field = 0; field < 2; field++) {
+                // Same parity uses the coded vector, opposite parity the derived one.
+                this._predictField(frame, forward, mbX, mbY, field, field, mvX, mvY, false);
+                this._predictField(
+                    frame, forward, mbX, mbY, field, 1 - field,
+                    oppositeX[field], oppositeY[field], true
+                );
+                this._averageField(frame, mbX, mbY, field);
+            }
+        } else {
+            const parity = references.currentParity;
+            const opposite = 1 - parity;
+            const e = parity === 1 ? E_BOTTOM_FROM_TOP : E_TOP_FROM_BOTTOM;
+
+            this._predictFieldPicture(
+                frame, referenceFieldSource(references, picture, 0, parity), parity,
+                mbX, mbY, 0, 16, mvX, mvY, false
+            );
+            this._predictFieldPicture(
+                frame, referenceFieldSource(references, picture, 0, opposite), opposite,
+                mbX, mbY, 0, 16,
+                dualPrimeComponent(mvX, 1, 0, dmvX),
+                dualPrimeComponent(mvY, 1, e, dmvY),
+                true
+            );
+            this._averageFieldPicture(frame, mbX, mbY, 0, 16);
+        }
+
+        this.blocks.resetDcPredictors(picture.intraDcPrecision);
+        if (!hasPattern) return;
+
+        this._addResidualBlocks(
+            reader, sequence, picture, frame, cbp, mbX, mbY,
+            picture.isFramePicture ? dctType : 0
+        );
     }
 
     /**

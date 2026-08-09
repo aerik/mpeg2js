@@ -50,7 +50,14 @@ const FIELD_STREAMS = [
     {
         name: 't.mpg',
         why: 'field pictures throughout, in a program stream',
-        fieldPairs: 'some',
+    },
+    {
+        name: 'mpeg2_field_encoding.ts',
+        why: 'dual prime and 16x8 motion, in a transport stream',
+        // The capture ends part way through its final picture, so one decode error at the
+        // very end of the stream is the file's own truncation rather than a decoder fault.
+        // ffmpeg reports damage in the same place.
+        allowTrailingError: true,
     },
 ];
 
@@ -89,6 +96,19 @@ for (const spec of FIELD_STREAMS) {
 
         const { frames, stats } = decodeToFrames(video);
 
+        if (spec.allowTrailingError) {
+            assert.ok(
+                stats.errors.length <= 1,
+                `expected at most the truncated final picture, got ${stats.errors.length} errors:\n` +
+                stats.errors.map((e) => `  @${e.offset}: ${e.message}`).join('\n')
+            );
+            assert.ok(
+                frames.length >= index.frameCount - 1,
+                'only the truncated final frame may be missing'
+            );
+            return;
+        }
+
         assert.deepEqual(
             stats.errors,
             [],
@@ -114,6 +134,48 @@ test('sony-ct3.bs displays in the order the pairing implies', (t) => {
     // Coded order is I P P B I B B. A frame built from two field pictures takes its type
     // from the first of them, which is why the I+P pair at the front reads as one I frame.
     assert.equal(order, 'I P B P B B I');
+});
+
+/**
+ * Coverage, asserted rather than assumed.
+ *
+ * A green suite over a branch nothing ever executed is the likeliest bad outcome for the
+ * interlaced coding tools, because no encoder available here emits them and they can only be
+ * reached from downloaded conformance streams. These counters make the corpus prove it
+ * exercises each path, so a fixture that silently fails to download degrades into a failure
+ * here rather than into false confidence.
+ */
+test('the corpus exercises field pictures, 16x8 motion and dual prime', (t) => {
+    const totals = {
+        fieldPictureMacroblocks: 0,
+        sixteenByEightMacroblocks: 0,
+        dualPrimeMacroblocks: 0,
+        dualPrimeFrameMacroblocks: 0,
+    };
+
+    let anyFixture = false;
+    for (const name of ['sony-ct3.bs', 't.mpg', 'mpeg2_field_encoding.ts']) {
+        if (!fixture(name)) continue;
+        anyFixture = true;
+        const { video } = open(name);
+        const { decoder } = decodeToFrames(video);
+        for (const key of Object.keys(totals)) totals[key] += decoder.slices[key];
+    }
+    if (!anyFixture) return t.skip('no field fixtures downloaded; run "npm run fixtures"');
+
+    assert.ok(totals.fieldPictureMacroblocks > 0, 'no field picture macroblocks were decoded');
+    assert.ok(totals.sixteenByEightMacroblocks > 0, 'no 16x8 macroblocks were decoded');
+    assert.ok(totals.dualPrimeMacroblocks > 0, 'no dual prime macroblocks were decoded');
+
+    // Dual prime inside a FRAME picture is the one path with no fixture. The corpus only
+    // contains dual prime in field pictures, and no encoder available here can produce the
+    // frame variant. This assertion records that gap so it stays visible; if a fixture ever
+    // covers it, this is the line that will fail and want updating.
+    assert.equal(
+        totals.dualPrimeFrameMacroblocks,
+        0,
+        'a fixture now covers frame-picture dual prime; verify it and update this test'
+    );
 });
 
 test('a P second field is accepted with no previous reference frame', (t) => {

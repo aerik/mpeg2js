@@ -40,6 +40,12 @@ are the expensive ones, because they pass a visual check.
   default matrix**, not "keep the current one". The same flag in `quant_matrix_extension`
   means the opposite: no change. A stream that loads a custom matrix in one sequence header
   and omits it in the next will decode with subtly wrong contrast from then on.
+- **SILENT.** A luma matrix loaded by `quant_matrix_extension` replaces the **chroma** matrix
+  too. At 4:2:0 this is forced rather than optional: `load_chroma_intra_quantiser_matrix`
+  shall be zero there, so the luma matrix is the only matrix that exists. Keeping a separate
+  stale chroma copy leaves luma decoding perfectly while chroma dequantises against the wrong
+  matrix, which reads as a colour space quibble, not a decoder fault. Do the copy *before*
+  reading any explicit chroma matrix, since 4:2:2 and 4:4:4 may then override it.
 - The default non-intra matrix is uniform (all 16), so its scan order does not matter. The
   default intra matrix is not uniform, so its order does.
 - **The aspect ratio field means something different from MPEG-1.** In MPEG-2 it encodes a
@@ -201,13 +207,55 @@ are the expensive ones, because they pass a visual check.
   the macroblock into upper and lower halves within the field. Name them distinctly in code.
 - The reference field parity is selected independently of which destination field a vector
   serves. A vector writing the top field may legitimately reference the bottom field.
+- **SILENT.** In a field picture the reference field of a given parity is not always in a
+  reference slot. For the **second field of a P frame**, the opposite-parity field is the
+  *first field of the frame currently being decoded* (7.6.2.1, Figures 7-7 and 7-8), which is
+  still under construction. Taking it from the previous reference frame instead reads a field
+  one whole frame stale: the picture stays recognisable and only alternate lines lag, so it
+  looks like judder rather than corruption. B pictures never hit this, because a B field is
+  not a reference and neither is its partner.
+- Pad frame borders after **every field**, not after every frame, or the second field of a
+  pair references an unpadded first field.
+- **SILENT.** A field picture's assumed motion type is *field-based*, so an intra macroblock
+  carrying concealment motion vectors emits a `motion_vertical_field_select` bit **before**
+  the vector. A frame picture assumes frame-based and emits no such bit. Missing that one bit
+  desynchronises every following macroblock, and only on interlaced streams that also use
+  concealment.
+
+## 12a. Dual prime
+
+- Only valid in P pictures, and only where no B pictures intervene.
+- `dmvector` is **interleaved** between the vector components, not appended after them:
+  horizontal component, `dmvector[0]`, vertical component, `dmvector[1]`. Reading both
+  components then both differentials consumes the same number of bits and desynchronises
+  nothing immediately, so the mistake survives until the vectors are simply wrong.
+- No `motion_vertical_field_select` bit is present, because `dmv` is 1.
+- The derivation is `((v * m) // 2) + e + dmvector`, where `//` is the spec's *round to
+  nearest, halves away from zero*. That is a third division, distinct from `/` (toward zero)
+  and `DIV` (toward minus infinity); all three appear in this standard and agree on every
+  positive even value.
+- `m` is the field distance to the opposite-parity reference (Table 7-11). In a field picture
+  it is always 1. In a frame picture it depends on `top_field_first`: 1 and 3, swapped when
+  the bottom field leads.
+- `e` corrects for the line offset between fields (Table 7-12): `+1` predicting a bottom
+  field from a top reference, `-1` for the reverse. Reversing the sign displaces the
+  opposite-parity half of every prediction by two frame lines, which averages against a
+  correct same-parity prediction into a soft vertical smear rather than anything obviously
+  broken.
+- Range wrapping does **not** apply to the derived vectors.
 
 ## 13. Skipped macroblocks
 
-- **P picture:** zero motion vector, prediction from the forward reference, predictors reset.
-- **B picture:** the previous macroblock's prediction mode and *all* its vectors are reused,
-  and predictors are **not** reset. Applying the P rule here is a common bug that produces
-  intermittent blockiness on low-motion B frames.
+- **P frame picture:** zero motion vector, prediction from the forward reference, predictors
+  reset.
+- **B frame picture:** the previous macroblock's prediction mode and *all* its vectors are
+  reused, and predictors are **not** reset. Applying the P rule here is a common bug that
+  produces intermittent blockiness on low-motion B frames.
+- **P field picture:** field-based, zero vector, from the field of the **same parity**,
+  predictors reset.
+- **B field picture:** field-based, from the field of the **same parity**, direction copied
+  from the previous macroblock, vectors from the predictors, predictors untouched. Note the
+  field select is *not* inherited even though the direction is.
 - Skips always reset the intra DC predictors.
 
 ## 14. Reference management and output
@@ -257,6 +305,27 @@ vectors - skips in P frame, P field and B - escape-coded coefficients - DC size 
 MPEG-1 range - motion vector range wrap in both directions - custom quantiser matrix loaded
 and reverted - macroblock gap at slice start.
 
-**Known coverage gaps in the current corpus:** dual-prime motion and concealment motion
-vectors are not confirmed present in any fixture, and ffmpeg cannot generate either. See
-`test/fixtures/README.md`.
+**Known coverage gap:** dual prime inside a **frame** picture. The corpus reaches dual prime
+only through `mpeg2_field_encoding.ts`, which is field-picture throughout, and no encoder
+available here can produce the frame variant. That branch shares its arithmetic with the
+verified field path but is not itself exercised;
+`test/conformance/field-pictures.test.js` asserts the gap so it stays visible.
+
+Everything else in the matrix above is reached. `sony-ct3.bs` covers field and frame pictures
+mixed in one sequence, both field orders, and I+P field pairing; `mpeg2_field_encoding.ts`
+covers 16x8 and dual prime; `tcela-6.bits` covers concealment motion vectors.
+
+---
+
+## Verifying against ffmpeg
+
+One trap belongs to the harness rather than the decoder, and it imitates a decoder bug well
+enough to be worth recording.
+
+**Pass `-vsync 0` when extracting reference frames.** Without it ffmpeg conforms rawvideo
+output to a constant frame rate and **duplicates** any picture carrying `repeat_first_field`.
+The reference then holds more frames than the stream codes, and every comparison after the
+first repeat is off by one. That presents as a decoder correct for the first frames and then
+catastrophically wrong, with a steeply falling PSNR slope, which is a convincing imitation of
+a reference-management fault. Only interlaced conformance streams tend to set the flag, so
+the harness defect stays hidden until exactly the content that is hardest to debug.

@@ -137,6 +137,51 @@ export function decodeDmvector(reader) {
 }
 
 /**
+ * e[parity_ref][parity_pred] from Table 7-12: the correction for the vertical offset between
+ * the lines of the two fields.
+ *
+ * A bottom field line sits one frame line BELOW the top field line of the same index.
+ * Vertical vectors here are in half field lines, and one half field line is one frame line,
+ * so the correction is one unit. A positive vertical vector reads from lower down (7.6.4),
+ * so predicting a bottom field from a top reference reads one unit lower, and predicting a
+ * top field from a bottom reference reads one unit higher.
+ *
+ * Getting the sign backwards displaces the opposite-parity half of every dual prime
+ * prediction by two frame lines. Averaged against a correct same-parity prediction that
+ * yields a soft vertical smear rather than anything that looks broken.
+ */
+export const E_TOP_FROM_BOTTOM = -1; // e[1][0]
+export const E_BOTTOM_FROM_TOP = 1; // e[0][1]
+
+/**
+ * The specification's // operator, for a divisor of 2: integer division rounding to the
+ * nearest integer, with half-integer values rounded AWAY from zero.
+ *
+ * Distinct from both / (truncate toward zero) and DIV (truncate toward minus infinity). All
+ * three appear in this standard and mean different things, and they agree on every positive
+ * even value, so a mix-up survives most testing.
+ */
+export function halfRoundAwayFromZero(value) {
+    return value >= 0 ? (value + 1) >> 1 : -((1 - value) >> 1);
+}
+
+/**
+ * Derive one component of a dual prime opposite-parity motion vector (7.6.3.6).
+ *
+ * The coded vector spans the distance to the same-parity reference field. The opposite
+ * parity field sits at a different temporal distance, so the vector is scaled by m/2, then
+ * corrected by e for the line offset between fields, then adjusted by the small differential
+ * vector carried in the bitstream.
+ *
+ * @param {number} m field distance to the opposite parity reference, from Table 7-11
+ * @param {number} e line offset correction, zero for the horizontal component
+ * @param {number} dmv the decoded dmvector component, one of -1, 0, 1
+ */
+export function dualPrimeComponent(component, m, e, dmv) {
+    return halfRoundAwayFromZero(component * m) + e + dmv;
+}
+
+/**
  * Derive chroma motion vectors for 4:2:0.
  *
  * Both components are halved with truncation TOWARD ZERO, which is not the same as an

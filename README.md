@@ -15,45 +15,13 @@ standalone though, and knows nothing about DICOM.
 
 ## Status
 
-Under construction. See `docs/conformance-checklist.md` for the correctness rules being
-implemented against, and the milestone list below for progress.
+Feature complete for Main Profile @ Main Level. See `docs/conformance-checklist.md` for the
+correctness rules it is implemented against.
 
-Working today: elementary, program and transport stream input; intra, predicted and
-bidirectional decoding; field DCT and field-based motion inside frame pictures; canvas
-rendering; playback and random access by frame index.
-
-**Not yet implemented:** field pictures (`picture_structure` 1 or 2) and dual-prime motion.
-Streams using them are reported, not silently mis-decoded.
-
-### Field pictures: what is done and what remains
-
-The decoder side is in place and tested: field pairing (two complementary field pictures
-share one frame buffer), parity tracking, per-field border padding so the second field can
-reference the first, and the reference plumbing that carries the in-progress frame down to
-the slice layer. It is inert until the slice layer uses it.
-
-What remains, all in `src/slice.js`:
-
-1. **Destination geometry.** A field picture writes every other frame row, so the write
-   stride doubles and the base row is `pictureRow * 2 + parity`. This touches macroblock
-   addressing and both the intra and residual write paths.
-2. **`field_motion_type`.** Field-based (one vector) and 16x8 (two vectors, splitting the
-   macroblock into upper and lower halves *within the field*). Note this 16x8 is a
-   different thing from field-based prediction inside a frame picture, which is already
-   implemented; they are named distinctly in the code for that reason.
-3. **Reference field resolution.** The subtle one: for the second field of a frame, a
-   vector selecting the opposite parity references the first field of *the current frame*,
-   not the previous reference frame. `_references` already carries `current`,
-   `currentParity` and `isSecondField` for this.
-
-Three fixtures verify it: `sony-ct3.bs` (6 field pictures mixed with 4 frame pictures,
-also covering table B.15, alternate scan, non-linear quantiser and `intra_dc_precision > 0`),
-`t.mpg`, and `mpeg2_field_encoding.ts`.
-
-**Dual-prime is deliberately out of scope.** It can be written from the specification, but
-ffmpeg cannot encode it and no fixture in the corpus is confirmed to contain it, so it
-could not be verified. An untested branch that silently produces wrong pixels is worse than
-a clean error.
+Elementary, program and transport stream input; intra, predicted and bidirectional
+decoding; the full interlaced tool set (field pictures, field DCT, field and 16x8 motion,
+dual prime, concealment motion vectors); canvas rendering; playback and random access by
+frame index.
 
 | Milestone | Scope | State |
 |---|---|---|
@@ -63,9 +31,38 @@ a clean error.
 | M3 | P-frames | done |
 | M4 | B-frames, reorder, flush | done |
 | M5 | Rendering, player, seek | done |
-| M6 | Full MP@ML | partial: field-in-frame done; field pictures, dual-prime, concealment MVs outstanding |
+| M6 | Full MP@ML | done |
 | M7 | Transport Stream | done |
-| M8 | Performance pass | measured, not yet optimised |
+| M8 | Performance pass | measured; 4x real time, so not optimised further |
+
+### Measured conformance
+
+Every decodable fixture in the corpus, compared against ffmpeg. Max abs error is per sample
+across all three planes. The IDCT is deliberately not bit-exact specified, so a few units of
+difference is permitted and expected; the PSNR slope is the check that discriminates,
+because permissible transform variance is flat while a real arithmetic bug declines.
+
+| Stream | What it covers | Max err | Worst PSNR | Slope |
+|---|---|---|---|---|
+| 3 real DICOM clips | the actual product content | 3 | 65.1 dB | -0.03 |
+| `sony-ct3.bs` | field and frame pictures mixed, both field orders, I+P pairing, B.15, alternate scan, non-linear quant | 2 | 63.9 dB | -0.07 |
+| `mpeg2_field_encoding.ts` | dual prime, 16x8 motion, transport stream | 4 | 60.1 dB | -0.02 |
+| `t.mpg` | field pictures in a program stream | 2 | 63.6 dB | -0.01 |
+| `gen-long-p-chain.m2v` | 300-frame P chain, the drift test | 4 | 56.3 dB | -0.19 |
+| `gen-interlaced.m2v` | field DCT and field motion in frame pictures | 3 | 59.7 dB | +0.04 |
+| 8 other generated streams | B.15, alternate scan, non-linear quant, cropping, all three containers | 3 | 61.5 dB | flat |
+| 4 downloaded streams | DVD VOB stills, matrixbench, mm-short, tcela-6 | 2 | 61.6 dB | flat |
+
+Out-of-scope input is rejected with a typed error naming the reason rather than mis-decoded:
+`hhi_burst_422_short.bits` and `xdcam8mp2-1s_small.ts` (4:2:2), `resolutionchange.mpg`
+(High Level).
+
+**One gap worth stating plainly.** Dual prime inside a *frame* picture has no fixture. The
+corpus contains dual prime only in field pictures, and no encoder available here can produce
+the frame variant, so that branch is written from the specification and shares its verified
+arithmetic but is not itself exercised.
+`test/conformance/field-pictures.test.js` asserts the gap explicitly, so it stays visible
+rather than being mistaken for coverage.
 
 ### Measured performance
 
