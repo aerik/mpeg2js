@@ -278,6 +278,11 @@ no prior build needed.
 
 `dist/` is generated and not committed.
 
+`demo/bundled.html` is the demo running against the distributable rather than the modules, so
+the thing being shipped can be exercised in a browser. It is the same page as `demo/index.html`
+apart from the import, and it needs the build to have been run. Serve both over http: a module
+worker cannot be loaded from a `file://` page.
+
 ## Development
 
 Requires Node 20+. ffmpeg and dcmtk are needed only to build test fixtures.
