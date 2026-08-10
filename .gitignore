@@ -10,6 +10,10 @@ test/fixtures/*
 test/reference/*
 !test/reference/.gitkeep
 
+# Build output. Generated from src/ by tools/build.mjs; never the source of truth.
+# Build it with `npm run build` and check it with `npm run build:verify`.
+dist/
+
 *.log
 .DS_Store
 Thumbs.db

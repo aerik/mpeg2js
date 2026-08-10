@@ -17,6 +17,8 @@
     "fixtures:fetch": "node tools/fetch-samples.mjs",
     "fixtures:gen": "node tools/gen-fixtures.mjs",
     "fixtures": "npm run fixtures:dicom && npm run fixtures:fetch && npm run fixtures:gen",
+    "build": "node tools/build.mjs",
+    "build:verify": "node tools/build.mjs && node tools/verify-bundle.mjs",
     "demo": "node tools/serve-demo.mjs"
   }
 }

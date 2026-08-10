@@ -94,6 +94,22 @@ that closes off work.
 - Comment *why*, especially where the code looks wrong but matches the spec (for example
   `(x / 32) | 0` instead of `>> 5`, which is deliberate and load-bearing).
 
+## Building
+
+`tools/build.mjs` flattens `src/` into `dist/mpeg2js.js` plus `dist/mpeg2js.worker.js`. There
+is no bundler dependency, which is only affordable because the source keeps to a shape the
+transform can handle: **static named imports and named exports, no default exports, no star
+imports, no dynamic import.** Anything else throws at build time rather than being quietly
+dropped from the bundle, but the rule is worth keeping in mind before writing a new module.
+
+The library finds its worker through `import.meta.url`, so the two files must ship in the same
+directory unless the caller passes `workerUrl`. `tools/build.mjs` rewrites that one filename
+and fails the build if it does not find exactly one reference to rewrite.
+
+Never trust a bundle by reading it. `npm run build:verify` decodes the whole corpus through
+both the modules and the bundle and compares pixels, which is what actually catches a module
+dropped from the graph.
+
 ## Layout
 
 `src/` decoder core and renderers, `test/unit` + `test/conformance`, `tools/` dev-time

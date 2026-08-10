@@ -238,6 +238,46 @@ Inspect what the parser sees for any stream:
 node tools/trace.mjs test/fixtures/some-stream.mpg --frames 20
 ```
 
+## Building a distributable
+
+```
+npm run build          # write dist/
+npm run build:verify   # build, then check it against the modules
+```
+
+Two files, both self-contained:
+
+| File | What |
+|---|---|
+| `dist/mpeg2js.js` | the library, an ES module exporting exactly what `src/index.js` does |
+| `dist/mpeg2js.worker.js` | the worker, loaded by the library from beside it |
+
+**Keep them in the same directory and nothing needs configuring.** The library resolves the
+worker against its own `import.meta.url`, so a sibling file is found on its own. If they have
+to live apart, pass the location through:
+
+```js
+const player = new Mpeg2Player(canvas, {
+    useWorker: true,
+    workerUrl: '/assets/mpeg2js.worker.js',
+});
+```
+
+The worker is a second file rather than an inlined `Blob` because inlining means embedding a
+whole second copy of the decoder as a string. Two files that ship together are cheaper and
+easier to read.
+
+There is no bundler dependency; `tools/build.mjs` does the flattening, which is affordable
+because the source deliberately sticks to static named imports and named exports. That is a
+transform, though, and a transform that is 99% right yields a library that decodes almost
+everything correctly - a far worse outcome than a build error. So `npm run build:verify`
+decodes **every fixture through both the modules and the bundle and compares the pixels**,
+rather than inspecting the output and calling it plausible. `test/unit/bundle.test.js` builds
+into a temporary directory and covers the bundling-specific failures on every `npm test`, with
+no prior build needed.
+
+`dist/` is generated and not committed.
+
 ## Development
 
 Requires Node 20+. ffmpeg and dcmtk are needed only to build test fixtures.
@@ -245,6 +285,7 @@ Requires Node 20+. ffmpeg and dcmtk are needed only to build test fixtures.
 ```
 npm run fixtures     # download + generate + extract test streams
 npm test             # unit + conformance
+npm run build        # dist/mpeg2js.js and dist/mpeg2js.worker.js
 ```
 
 Fixtures are never committed. See `test/fixtures/README.md`.
