@@ -4,6 +4,15 @@
   "description": "Pure-JavaScript MPEG-2 (ISO/IEC 13818-2) video decoder for the browser. Zero runtime dependencies.",
   "type": "module",
   "license": "MIT",
+  "author": "Aerik Sylvan",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aerik/mpeg2js.git"
+  },
+  "homepage": "https://github.com/aerik/mpeg2js#readme",
+  "bugs": {
+    "url": "https://github.com/aerik/mpeg2js/issues"
+  },
   "main": "src/index.js",
   "engines": {
     "node": ">=20"
